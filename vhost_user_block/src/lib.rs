@@ -91,7 +91,7 @@ enum Error {
 pub const SYNTAX: &str = "vhost-user-block backend parameters \
     \"path=<image_path>,socket=<socket_path>,num_queues=<number_of_queues>,\
     queue_size=<size_of_each_queue>,readonly=true|false,direct=true|false,\
-    poll_queue=true|false\"";
+    poll_queue=true|false,client=on|off\"";
 
 impl convert::From<Error> for io::Error {
     fn from(e: Error) -> Self {
@@ -520,6 +520,7 @@ struct VhostUserBlkBackendConfig {
     readonly: bool,
     direct: bool,
     poll_queue: bool,
+    client: bool,
 }
 
 impl VhostUserBlkBackendConfig {
@@ -532,7 +533,8 @@ impl VhostUserBlkBackendConfig {
             .add("num_queues")
             .add("queue_size")
             .add("socket")
-            .add("poll_queue");
+            .add("poll_queue")
+            .add("client");
         parser.parse(backend).map_err(Error::FailedConfigParse)?;
 
         let path = parser.get("path").ok_or(Error::PathParameterMissing)?;
@@ -560,6 +562,11 @@ impl VhostUserBlkBackendConfig {
             .convert("queue_size")
             .map_err(Error::FailedConfigParse)?
             .unwrap_or(1024);
+        let client = parser
+            .convert::<Toggle>("client")
+            .map_err(Error::FailedConfigParse)?
+            .unwrap_or(Toggle(false))
+            .0;
 
         Ok(VhostUserBlkBackendConfig {
             path,
@@ -569,6 +576,7 @@ impl VhostUserBlkBackendConfig {
             readonly,
             direct,
             poll_queue,
+            client,
         })
     }
 }
@@ -602,12 +610,16 @@ pub fn start_block_backend(backend_command: &str) {
 
     debug!("blk_backend is created!\n");
 
-    let mut listener = match Listener::new(&backend_config.socket, true) {
-        Ok(listener) => listener,
-        Err(e) => {
-            error!("Failed to listen on vhost-user-block socket: {e}");
-            process::exit(1);
-        }
+    let mut listener = if backend_config.client {
+        None
+    } else {
+        Some(match Listener::new(&backend_config.socket, true) {
+            Ok(listener) => listener,
+            Err(e) => {
+                error!("Failed to listen on vhost-user-block socket: {e}");
+                process::exit(1);
+            }
+        })
     };
 
     let name = "vhost-user-blk-backend";
@@ -622,8 +634,12 @@ pub fn start_block_backend(backend_command: &str) {
 
     debug!("blk_daemon is created!\n");
 
-    if let Err(e) = blk_daemon.start(&mut listener) {
-        error!("Failed to start daemon for vhost-user-block with error: {e}\n");
+    let result = match listener.as_mut() {
+        Some(listener) => blk_daemon.start(listener),
+        None => blk_daemon.start_client(&backend_config.socket),
+    };
+    if let Err(e) = result {
+        error!("Failed to start daemon for vhost-user-block: {e}");
         process::exit(1);
     }
 
