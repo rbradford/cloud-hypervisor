@@ -1334,6 +1334,9 @@ components:
           default: false
         vhost_socket:
           type: string
+        vhost_mode:
+          type: string
+          default: "Client"
         rate_limiter_config:
           $ref: "#/components/schemas/RateLimiterConfig"
         pci_segment:

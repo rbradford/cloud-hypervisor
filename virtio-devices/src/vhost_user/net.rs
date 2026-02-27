@@ -80,7 +80,6 @@ impl Net {
         mac_addr: &mut Option<MacAddr>,
         mtu: Option<u16>,
         vu_cfg: VhostUserConfig,
-        server: bool,
         seccomp_action: SeccompAction,
         exit_evt: EventFd,
         access_platform_enabled: bool,
@@ -92,10 +91,14 @@ impl Net {
     ) -> Result<Net> {
         let mut num_queues = vu_cfg.num_queues;
 
-        let mut vu =
-            VhostUserHandle::connect(server, &vu_cfg.socket, num_queues, false, &exit_evt, |_| {
-                Ok(())
-            })?;
+        let mut vu = VhostUserHandle::connect(
+            vu_cfg.server,
+            &vu_cfg.socket,
+            num_queues,
+            false,
+            &exit_evt,
+            |_| Ok(()),
+        )?;
 
         let (
             avail_features,
@@ -280,7 +283,7 @@ impl Net {
                 acked_protocol_features,
                 socket_path: vu_cfg.socket,
                 vu_num_queues,
-                server,
+                server: vu_cfg.server,
                 vring_bases,
                 ..VhostUserCommon::new(virtio_common)
             },

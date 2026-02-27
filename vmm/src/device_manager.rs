@@ -3144,6 +3144,7 @@ impl DeviceManager {
                 socket,
                 num_queues: disk_cfg.num_queues,
                 queue_size: disk_cfg.queue_size,
+                server: matches!(disk_cfg.vhost_mode, VhostMode::Server),
             };
             let vhost_user_block = Arc::new(Mutex::new(
                 match vhost_user::Blk::new(
@@ -3346,10 +3347,7 @@ impl DeviceManager {
                 socket,
                 num_queues: net_cfg.num_queues,
                 queue_size: net_cfg.queue_size,
-            };
-            let server = match net_cfg.vhost_mode {
-                VhostMode::Client => false,
-                VhostMode::Server => true,
+                server: matches!(net_cfg.vhost_mode, VhostMode::Server),
             };
             let vhost_user_net = Arc::new(Mutex::new(
                 match vhost_user::Net::new(
@@ -3357,7 +3355,6 @@ impl DeviceManager {
                     &mut net_cfg.mac,
                     net_cfg.mtu,
                     vu_cfg,
-                    server,
                     self.seccomp_action.clone(),
                     self.exit_evt
                         .try_clone()

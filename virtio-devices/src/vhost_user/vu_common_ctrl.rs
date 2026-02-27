@@ -50,6 +50,7 @@ const VHOST_LOG_PAGE: u64 = 0x1000;
 #[derive(Debug, Clone)]
 pub struct VhostUserConfig {
     pub socket: String,
+    pub server: bool,
     pub num_queues: u16,
     pub queue_size: u16,
 }

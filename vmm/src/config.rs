@@ -1667,7 +1667,7 @@ impl DiskConfig {
     pub const SYNTAX: &'static str = "Disk parameters \
         \"path=<disk_image_path>,readonly=on|off,direct=on|off,iommu=off|virtio,\
         num_queues=<number_of_queues>,queue_size=<size_of_each_queue>,\
-        vhost_user=on|off,socket=<vhost_user_socket_path>,\
+        vhost_user=on|off,socket=<vhost_user_socket_path>,vhost_mode=client|server,\
         bw_size=<bytes>,bw_one_time_burst=<bytes>,bw_refill_time=<ms>,\
         bw_burst_rate=<bytes_per_second>,bw_burst_seconds=<seconds>,\
         bw_burst_recharge_seconds=<seconds>,\
@@ -1691,6 +1691,7 @@ impl DiskConfig {
             .add("num_queues")
             .add("vhost_user")
             .add("socket")
+            .add("vhost_mode")
             .add_all(RATE_LIMITER_OPTIONS)
             .add("_disable_io_uring")
             .add("_disable_aio")
@@ -1731,6 +1732,10 @@ impl DiskConfig {
             .unwrap_or(Toggle(false))
             .0;
         let vhost_socket = parser.get("socket");
+        let vhost_mode = parser
+            .convert("vhost_mode")
+            .map_err(Error::ParseDisk)?
+            .unwrap_or_default();
         let disable_io_uring = parser
             .convert::<Toggle>("_disable_io_uring")
             .map_err(Error::ParseDisk)?
@@ -1801,6 +1806,7 @@ impl DiskConfig {
             queue_size,
             vhost_user,
             vhost_socket,
+            vhost_mode,
             rate_limit_group,
             rate_limiter_config,
             disable_io_uring,
@@ -5549,6 +5555,7 @@ pub(crate) mod tests {
             queue_size: 128,
             vhost_user: false,
             vhost_socket: None,
+            vhost_mode: VhostMode::Client,
             disable_io_uring: false,
             disable_aio: false,
             rate_limit_group: None,
@@ -5696,6 +5703,24 @@ pub(crate) mod tests {
             }
         );
         DiskConfig::parse("path=/path/to_file,guest_block_size=abc").unwrap_err();
+        for (mode, expected) in [("server", VhostMode::Server), ("client", VhostMode::Client)] {
+            assert_eq!(
+                DiskConfig::parse(&format!(
+                    "vhost_user=true,socket=/tmp/sock,vhost_mode={mode}"
+                ))?,
+                DiskConfig {
+                    path: None,
+                    vhost_user: true,
+                    vhost_socket: Some(String::from("/tmp/sock")),
+                    vhost_mode: expected,
+                    ..disk_fixture()
+                }
+            );
+        }
+        assert_eq!(
+            DiskConfig::parse("vhost_user=true,socket=/tmp/sock")?.vhost_mode,
+            VhostMode::Client,
+        );
         Ok(())
     }
 

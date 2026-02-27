@@ -99,10 +99,14 @@ impl Blk {
     ) -> Result<Blk> {
         let num_queues = vu_cfg.num_queues;
 
-        let mut vu =
-            VhostUserHandle::connect(false, &vu_cfg.socket, num_queues, false, &exit_evt, |_| {
-                Ok(())
-            })?;
+        let mut vu = VhostUserHandle::connect(
+            vu_cfg.server,
+            &vu_cfg.socket,
+            num_queues,
+            false,
+            &exit_evt,
+            |_| Ok(()),
+        )?;
 
         let (
             avail_features,
@@ -215,6 +219,7 @@ impl Blk {
                 socket_path: vu_cfg.socket,
                 vu_num_queues,
                 vring_bases,
+                server: vu_cfg.server,
                 ..VhostUserCommon::new(virtio_common)
             },
             id,
