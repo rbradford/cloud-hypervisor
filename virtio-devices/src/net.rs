@@ -525,9 +525,14 @@ impl Net {
     ) -> Result<Self> {
         assert!(!taps.is_empty());
 
-        // Skip advertising VIRTIO_NET_F_MTU and let the guest fall back to the Ethernet default if querying failed
+        // VIRTIO_NET_F_MTU requires a value in 68..=65535. Fall back to the
+        // Ethernet default if the query fails or its result is out of range.
         let mtu = match taps[0].mtu() {
-            Ok(m) => Some(m as u16),
+            Ok(m @ 68..=65535) => Some(m as u16),
+            Ok(m) => {
+                warn!("Tap MTU {m} outside virtio range; not advertising VIRTIO_NET_F_MTU");
+                None
+            }
             Err(e) => {
                 warn!("Failed to query tap MTU; not advertising VIRTIO_NET_F_MTU: {e}");
                 None
