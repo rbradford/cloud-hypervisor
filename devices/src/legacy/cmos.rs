@@ -14,7 +14,7 @@ use std::{mem, thread};
 #[cfg_attr(target_env = "musl", allow(deprecated))]
 use libc::time_t;
 use libc::{CLOCK_REALTIME, clock_gettime, gmtime_r, timespec, tm};
-use log::{debug, info};
+use log::{debug, error, info};
 use serde::{Deserialize, Serialize};
 use vm_device::BusDevice;
 use vm_migration::{Migratable, MigratableError, Pausable, Snapshot, Snapshottable, Transportable};
@@ -112,7 +112,10 @@ impl BusDevice for Cmos {
             DATA_OFFSET => {
                 if self.index == 0x8f && data[0] == 0 {
                     info!("CMOS reset");
-                    self.reset_evt.write(1).unwrap();
+                    if let Err(e) = self.reset_evt.write(1) {
+                        error!("Failed to signal CMOS reset: {e}");
+                        return None;
+                    }
                     // Spin until we are sure the reset_evt has been handled and that when
                     // we return from the KVM_RUN we will exit rather than re-enter the guest.
                     while !self.vcpus_kill_signalled.load(Ordering::SeqCst) {
