@@ -114,7 +114,10 @@ impl QcowDisk {
                 };
                 e.with_op(ErrorOp::Open)
             })?;
-        let data_raw_file = inner.raw_file.clone();
+        let data_raw_file = inner
+            .raw_file
+            .try_clone()
+            .map_err(|e| BlockError::new(BlockErrorKind::Io, DiskFileError::Clone(e)))?;
         Ok(QcowDisk {
             metadata: Arc::new(QcowMetadata::new(inner)),
             backing_file: backing_file.map(shared_backing_from).transpose()?,
@@ -334,23 +337,31 @@ impl disk_file::DiskFile for QcowDisk {}
 
 impl disk_file::AsyncDiskFile for QcowDisk {
     fn try_clone(&self) -> BlockResult<Box<dyn disk_file::AsyncDiskFile>> {
+        let data_raw_file = self
+            .data_raw_file
+            .try_clone()
+            .map_err(|e| BlockError::new(BlockErrorKind::Io, DiskFileError::Clone(e)))?;
         Ok(Box::new(QcowDisk {
             metadata: Arc::clone(&self.metadata),
             backing_file: self.backing_file.as_ref().map(Arc::clone),
             sparse: self.sparse,
-            data_raw_file: self.data_raw_file.clone(),
+            data_raw_file,
             use_io_uring: self.use_io_uring,
         }))
     }
 
     fn create_async_io(&self, ring_depth: u32) -> BlockResult<Box<dyn AsyncIo>> {
+        let data_raw_file = self
+            .data_raw_file
+            .try_clone()
+            .map_err(|e| BlockError::new(BlockErrorKind::Io, DiskFileError::Clone(e)))?;
         if self.use_io_uring {
             #[cfg(feature = "io_uring")]
             {
                 return Ok(Box::new(
                     QcowAsync::new(
                         Arc::clone(&self.metadata),
-                        self.data_raw_file.clone(),
+                        data_raw_file,
                         self.backing_file.as_ref().map(Arc::clone),
                         self.sparse,
                         ring_depth,
@@ -368,7 +379,7 @@ impl disk_file::AsyncDiskFile for QcowDisk {
         let _ = ring_depth;
         Ok(Box::new(QcowSync::new(
             Arc::clone(&self.metadata),
-            self.data_raw_file.clone(),
+            data_raw_file,
             self.backing_file.as_ref().map(Arc::clone),
             self.sparse,
         )))

@@ -2019,7 +2019,7 @@ mod tests {
         let (inner, backing, sparse) = super::super::parser::parse_qcow(raw, 0, true).unwrap();
         assert!(backing.is_none());
         let refcount_bits = 1u64 << inner.header.refcount_order;
-        let writable_data_file = inner.raw_file.clone();
+        let writable_data_file = inner.raw_file.try_clone().unwrap();
         let metadata = Arc::new(QcowMetadata::new(inner));
         let old_host_offset = match &metadata
             .map_clusters_for_read(0, CLUSTER_SIZE as usize, false)
@@ -2244,7 +2244,7 @@ mod tests {
         let raw = AlignedFile::new(file.try_clone().unwrap(), false);
         let (inner, backing, sparse) = super::super::parser::parse_qcow(raw, 0, true).unwrap();
         assert!(backing.is_none());
-        let data_file = inner.raw_file.clone();
+        let data_file = inner.raw_file.try_clone().unwrap();
         let metadata = Arc::new(QcowMetadata::new(inner));
         let mut aio = QcowSync::new(Arc::clone(&metadata), data_file, None, sparse);
 

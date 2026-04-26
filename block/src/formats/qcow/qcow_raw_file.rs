@@ -396,18 +396,16 @@ impl QcowRawFile {
     pub(super) fn physical_size(&self) -> io::Result<u64> {
         self.file.metadata().map(|m| m.len())
     }
-}
 
-impl Clone for QcowRawFile {
-    fn clone(&self) -> Self {
-        QcowRawFile {
-            file: self.file.try_clone().expect("QcowRawFile cloning failed"),
+    pub(super) fn try_clone(&self) -> io::Result<Self> {
+        Ok(Self {
+            file: self.file.try_clone()?,
             cluster_size: self.cluster_size,
             cluster_mask: self.cluster_mask,
             refcount_block_entries: self.refcount_block_entries,
             read_refcount_fn: self.read_refcount_fn,
             write_refcount_fn: self.write_refcount_fn,
-        }
+        })
     }
 }
 
