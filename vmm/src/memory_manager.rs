@@ -791,6 +791,7 @@ where
 
 impl BusDevice for MemoryManager {
     fn read(&mut self, _base: u64, offset: u64, data: &mut [u8]) {
+        data.fill(0);
         if self.selected_slot < self.hotplug_slots.len() {
             let state = &self.hotplug_slots[self.selected_slot];
             if matches!(
@@ -818,6 +819,13 @@ impl BusDevice for MemoryManager {
                     data.copy_from_slice(&state.length.to_le_bytes()[4..]);
                 }
                 STATUS_OFFSET => {
+                    if data.len() != 1 {
+                        debug!(
+                            "Invalid sized read of memory hotplug status: {}",
+                            data.len()
+                        );
+                        return;
+                    }
                     if state.active {
                         data[0] |= 1 << ENABLE_FLAG;
                     }
@@ -840,9 +848,23 @@ impl BusDevice for MemoryManager {
     fn write(&mut self, _base: u64, offset: u64, data: &[u8]) -> Option<Arc<Barrier>> {
         match offset {
             SELECTION_OFFSET => {
+                if data.len() != size_of::<u32>() {
+                    debug!(
+                        "Invalid sized write of memory hotplug selector: {}",
+                        data.len()
+                    );
+                    return None;
+                }
                 self.selected_slot = usize::from(data[0]);
             }
             STATUS_OFFSET => {
+                if data.len() != 1 {
+                    debug!(
+                        "Invalid sized write of memory hotplug status: {}",
+                        data.len()
+                    );
+                    return None;
+                }
                 if self.selected_slot < self.hotplug_slots.len() {
                     let state = &mut self.hotplug_slots[self.selected_slot];
                     // The ACPI code writes back a 1 to acknowledge the insertion
