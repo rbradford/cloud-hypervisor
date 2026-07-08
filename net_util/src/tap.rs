@@ -5,7 +5,7 @@
 // Use of this source code is governed by a BSD-style license that can be
 // found in the THIRD-PARTY file.
 
-use std::ffi::{CStr, CString};
+use std::ffi::CString;
 use std::fs::File;
 use std::io::{Error as IoError, Read, Result as IoResult, Write};
 use std::net::{IpAddr, Ipv6Addr};
@@ -233,9 +233,15 @@ impl Tap {
             return Err(Error::ConfigureTap(IoError::last_os_error()));
         }
 
-        // SAFETY: `ifreq.ifr_name` is set by the `ioctl_with_mut_ref` call and we checked the
-        // return code, so the name must be a valid `CStr`.
-        let if_name = unsafe { CStr::from_ptr(ifreq.ifr_name.as_ptr()) }.to_owned();
+        // `ifr_name` was set by the ioctl above (return code checked); it is a
+        // NUL-terminated interface name. Scan up to the NUL, bounded by IFNAMSIZ.
+        let name: Vec<u8> = ifreq
+            .ifr_name
+            .iter()
+            .take_while(|&&c| c != 0)
+            .map(|&c| c as u8)
+            .collect();
+        let if_name = CString::new(name).expect("interface name has no interior NUL");
         Ok(Tap {
             tap_file: tuntap,
             if_name,
@@ -270,13 +276,16 @@ impl Tap {
         // SAFETY: IOCTL with correct arguments
         unsafe { Self::ioctl_with_mut_ref(&tap_file, libc::TUNGETIFF as c_ulong, &mut ifreq)? };
 
+        // `ifr_name` was set by the TUNGETIFF ioctl above (return code checked);
+        // it is a NUL-terminated interface name. Scan up to the NUL.
         let if_name = {
-            let ifr_ptr = ifreq.ifr_name.as_ptr();
-            // SAFETY: The `ifr_name` field of the union is a valid, nul-terminated C string since it
-            // was just set by the ioctl call, and we checked for errors.
-            // We immediately convert the `CStr` to the owned `CString, so the memory of the union field
-            // is not accessed or mutated during the lifetime of the `Cstr`.
-            unsafe { CStr::from_ptr(ifr_ptr).to_owned() }
+            let name: Vec<u8> = ifreq
+                .ifr_name
+                .iter()
+                .take_while(|&&c| c != 0)
+                .map(|&c| c as u8)
+                .collect();
+            CString::new(name).expect("interface name has no interior NUL")
         };
 
         // Try and update flags. Depending on how the tap was created (macvtap
