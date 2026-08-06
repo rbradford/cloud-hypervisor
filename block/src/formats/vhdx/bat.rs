@@ -87,17 +87,17 @@ impl BatEntry {
         data_blocks_count + (data_blocks_count - 1) / chunk_ratio
     }
 
-    // Routine for writing BAT entries to the disk
-    pub(super) fn write_bat_entries(
+    pub(super) fn write_bat_entry(
         f: &AlignedFile,
         bat_offset: u64,
-        bat_entries: &[BatEntry],
+        index: u64,
+        entry: u64,
     ) -> Result<()> {
-        for (i, bat_entry) in bat_entries.iter().enumerate() {
-            let buf = bat_entry.0.to_le_bytes();
-            f.write_all_at(&buf, bat_offset + (i * size_of::<u64>()) as u64)
-                .map_err(VhdxBatError::WriteBat)?;
-        }
-        Ok(())
+        let offset = index
+            .checked_mul(size_of::<u64>() as u64)
+            .and_then(|offset| bat_offset.checked_add(offset))
+            .ok_or(VhdxBatError::InvalidEntryCount)?;
+        f.write_all_at(&entry.to_le_bytes(), offset)
+            .map_err(VhdxBatError::WriteBat)
     }
 }
