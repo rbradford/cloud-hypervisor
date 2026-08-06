@@ -57,20 +57,25 @@ impl BatEntry {
             return Err(VhdxBatError::InvalidEntryCount);
         }
 
-        let mut bat: Vec<BatEntry> = Vec::with_capacity(entry_count as usize);
-        let offset = bat_entry.file_offset;
-        for i in 0..entry_count {
-            let mut entry = [0u8; size_of::<u64>()];
-            f.read_exact_at(&mut entry, offset + i * size_of::<u64>() as u64)
+        const MAX_READ_BYTES: usize = 1 << 20;
+        const ENTRY_BYTES: usize = size_of::<u64>();
+        let table_bytes = entry_count as usize * ENTRY_BYTES;
+        let mut batch = vec![0; table_bytes.min(MAX_READ_BYTES)];
+        let mut bat = Vec::with_capacity(entry_count as usize);
+        for offset in (0..table_bytes).step_by(MAX_READ_BYTES) {
+            let bytes = (table_bytes - offset).min(batch.len());
+            f.read_exact_at(&mut batch[..bytes], bat_entry.file_offset + offset as u64)
                 .map_err(VhdxBatError::ReadBat)?;
-            let raw_entry = u64::from_le_bytes(entry);
-            if raw_entry & BAT_STATE_BIT_MASK == PAYLOAD_BLOCK_FULLY_PRESENT
-                && (raw_entry & BAT_FILE_OFF_MASK).saturating_add(disk_spec.block_size as u64)
-                    > disk_spec.image_size
-            {
-                return Err(VhdxBatError::PayloadPastEnd);
+            for entry in batch[..bytes].as_chunks::<ENTRY_BYTES>().0 {
+                let raw_entry = u64::from_le_bytes(*entry);
+                if raw_entry & BAT_STATE_BIT_MASK == PAYLOAD_BLOCK_FULLY_PRESENT
+                    && (raw_entry & BAT_FILE_OFF_MASK).saturating_add(disk_spec.block_size as u64)
+                        > disk_spec.image_size
+                {
+                    return Err(VhdxBatError::PayloadPastEnd);
+                }
+                bat.push(BatEntry(raw_entry));
             }
-            bat.insert(i as usize, BatEntry(raw_entry));
         }
 
         Ok(bat)
