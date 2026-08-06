@@ -16,7 +16,7 @@ use std::{ptr, result};
 
 use anyhow::{Context, anyhow};
 use event_monitor::event;
-use log::{error, info};
+use log::{debug, error, info};
 use seccompiler::SeccompAction;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
@@ -55,12 +55,8 @@ const WATCHDOG_TIMEOUT: u64 = WATCHDOG_TIMER_INTERVAL as u64 + 5;
 enum Error {
     #[error("Error programming timer fd")]
     TimerfdSetup(#[source] io::Error),
-    #[error("Descriptor chain too short")]
-    DescriptorChainTooShort,
     #[error("Failed adding used index")]
     QueueAddUsed(#[source] virtio_queue::Error),
-    #[error("Invalid descriptor")]
-    InvalidDescriptor,
     #[error("Failed to write to guest memory")]
     GuestMemoryWrite(#[source] guest_memory::Error),
 }
@@ -84,14 +80,20 @@ impl WatchdogEpollHandler {
         let queue = &mut self.queue;
         let mut used_descs = false;
         while let Some(mut desc_chain) = queue.pop_checked_chain(self.mem.memory(), None) {
-            let desc = desc_chain
-                .next()
-                .ok_or(Error::DescriptorChainTooShort)?
-                .map_err(|_| Error::InvalidDescriptor)?;
-
-            if !desc.is_write_only() || desc.is_empty() {
-                return Err(Error::InvalidDescriptor);
-            }
+            let Some(Ok(desc)) = desc_chain.next().filter(|desc| {
+                desc.as_ref()
+                    .is_ok_and(|d| d.is_write_only() && !d.is_empty())
+            }) else {
+                debug!(
+                    "Invalid watchdog descriptor chain at {}",
+                    desc_chain.head_index()
+                );
+                queue
+                    .add_used(desc_chain.memory(), desc_chain.head_index(), 0)
+                    .map_err(Error::QueueAddUsed)?;
+                used_descs = true;
+                continue;
+            };
 
             desc_chain
                 .memory()
