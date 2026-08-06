@@ -9,7 +9,7 @@ use std::os::fd::{AsRawFd, RawFd};
 use std::{io, mem};
 
 use io_uring::register::Restriction;
-use io_uring::{IoUring, opcode, squeue, types};
+use io_uring::{IoUring, Submitter, opcode, squeue, types};
 use log::{error, warn};
 use vmm_sys_util::eventfd::EventFd;
 
@@ -24,13 +24,13 @@ const IORING_REGISTER_ENABLE_RINGS: u8 = 12;
 /// Holds the `IoUring` and tracks the ops that are pending.
 pub struct UringDataIo {
     io_uring: IoUring,
-    // `in_flight` tracks every user_data value accepted by the kernel. Owned
+    // `in_flight` tracks every user_data value published to the SQ. Owned
     // data operations store `Some(op)` so their iovecs and backing buffers
     // remain valid until completion; metadata operations store `None`.
     in_flight: HashMap<u64, Option<AsyncIoOperation>>,
     completions: CompletionCommon,
     // `needs_submit_retry` is set when SQEs have been published to the ring,
-    // but the submit syscall failed before confirming kernel ownership.
+    // but have not all been consumed by the kernel.
     needs_submit_retry: bool,
 }
 
@@ -83,23 +83,15 @@ impl UringDataIo {
     fn submit_kernel_entry(&mut self, user_data: u64, entry: &squeue::Entry) -> io::Result<()> {
         self.reserve_user_data(user_data)?;
 
-        let (submitter, mut sq, _) = self.io_uring.split();
+        let mut sq = self.io_uring.submission();
         // SAFETY: the entry has no caller-owned buffer. `user_data` is retained
         // in `in_flight` until the CQE is consumed.
         if let Err(e) = unsafe { sq.push(entry) } {
             self.in_flight.remove(&user_data);
             return Err(io::Error::other(e));
         }
-        sq.sync();
-
-        match submitter.submit() {
-            Ok(_) => self.needs_submit_retry = false,
-            Err(e) => {
-                self.needs_submit_retry = true;
-                warn!("io_uring submit failed after SQE was published: {e}");
-                self.completions.notifier().write(1).unwrap();
-            }
-        }
+        drop(sq);
+        self.submit_pending(|submitter| submitter.submit());
 
         Ok(())
     }
@@ -116,7 +108,7 @@ impl UringDataIo {
 
         validate_batch(|user_data| self.in_flight.contains_key(&user_data), &batch)?;
 
-        let (submitter, mut sq, _) = self.io_uring.split();
+        let mut sq = self.io_uring.submission();
         let available = sq.capacity() - sq.len();
         if batch.len() > available {
             // Not enough space for the batch.
@@ -152,20 +144,27 @@ impl UringDataIo {
             }
         }
 
-        sq.sync();
-        match submitter.submit() {
-            Ok(_) => self.needs_submit_retry = false,
-            Err(e) => {
-                self.needs_submit_retry = true;
-                warn!("io_uring submit failed after SQEs were published: {e}");
-                signal_completion = true;
-            }
-        }
+        drop(sq);
+        self.submit_pending(|submitter| submitter.submit());
         if signal_completion {
             self.completions.notifier().write(1).unwrap();
         }
 
         Ok(())
+    }
+
+    fn submit_pending(&mut self, submit: impl FnOnce(&Submitter<'_>) -> io::Result<usize>) {
+        if let Err(e) = submit(&self.io_uring.submitter()) {
+            warn!("io_uring submit failed for retained SQEs: {e}");
+        }
+        // Refresh the SQ head after submitting. Older pending entries count
+        // too, and a successful submit may still leave some entries queued.
+        self.needs_submit_retry = !self.io_uring.submission().is_empty();
+        if self.needs_submit_retry {
+            // A retry can also be incomplete and produce no CQE. Arrange
+            // another event-loop pass even when there is no kernel wakeup.
+            self.completions.notifier().write(1).unwrap();
+        }
     }
 
     #[cold]
@@ -235,10 +234,7 @@ impl UringDataIo {
     /// by the corresponding operation.
     pub fn next_completion(&mut self) -> Option<AsyncIoCompletion> {
         if self.needs_submit_retry {
-            match self.io_uring.submitter().submit() {
-                Ok(_) => self.needs_submit_retry = false,
-                Err(e) => warn!("io_uring retry submit failed for retained SQEs: {e}"),
-            }
+            self.submit_pending(|submitter| submitter.submit());
         }
 
         if let Some(entry) = self.io_uring.completion().next() {
@@ -327,6 +323,55 @@ mod tests {
         }
 
         panic!("timed out waiting for io_uring completion");
+    }
+
+    #[test]
+    fn uring_retries_all_pending_entries() {
+        let mut data_io = UringDataIo::new(8).unwrap();
+        let queue_nop = |data_io: &mut UringDataIo, user_data| {
+            data_io.reserve_user_data(user_data).unwrap();
+            let entry = opcode::Nop::new().build().user_data(user_data);
+            // SAFETY: NOP has no buffers, and each ID is reserved until its CQE.
+            unsafe { data_io.io_uring.submission().push(&entry).unwrap() };
+        };
+        let submit_count = |data_io: &mut UringDataIo, count| {
+            data_io.submit_pending(|submitter| {
+                // SAFETY: the ring uses neither SQPOLL nor registered ring
+                // descriptors. Only queued NOPs are submitted, with no flags,
+                // wait requirement or signal mask.
+                unsafe { submitter.enter(count, 0, 0, None::<&libc::sigset_t>) }
+            });
+        };
+
+        queue_nop(&mut data_io, 1);
+        data_io.submit_pending(|_| Err(io::Error::from_raw_os_error(libc::EAGAIN)));
+        assert!(data_io.needs_submit_retry);
+        assert!(data_io.notifier().read().unwrap() > 0);
+
+        // With no CQEs, every unsuccessful retry still needs a wakeup.
+        for _ in 0..2 {
+            submit_count(&mut data_io, 0);
+            assert!(data_io.needs_submit_retry);
+            assert!(data_io.notifier().read().unwrap() > 0);
+        }
+
+        // Consuming as many entries as were newly pushed is insufficient:
+        // this submission also contains an older pending entry.
+        queue_nop(&mut data_io, 2);
+        submit_count(&mut data_io, 1);
+        assert_eq!(data_io.io_uring.submission().len(), 1);
+        assert!(data_io.needs_submit_retry);
+        assert_eq!(data_io.in_flight.len(), 2);
+        assert!(data_io.notifier().read().unwrap() > 0);
+
+        let mut completed = vec![
+            wait_for_completion(&mut data_io).user_data,
+            wait_for_completion(&mut data_io).user_data,
+        ];
+        completed.sort_unstable();
+        assert_eq!(completed, vec![1, 2]);
+        assert!(!data_io.needs_submit_retry);
+        assert!(data_io.in_flight.is_empty());
     }
 
     #[test]
