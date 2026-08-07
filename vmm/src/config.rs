@@ -1763,13 +1763,13 @@ impl DiskConfig {
             .unwrap_or(Toggle(false))
             .0;
 
-        let image_type = if vhost_socket.is_none() {
+        let image_type = if vhost_user {
+            ImageType::Unknown
+        } else {
             parser
                 .convert::<ImageType>("image_type")
                 .map_err(Error::ParseDisk)?
                 .unwrap_or(ImageType::Unknown)
-        } else {
-            ImageType::Unknown
         };
 
         let lock_granularity = parser
