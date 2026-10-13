@@ -1,0 +1,3932 @@
+{
+  "cpuid": {
+    "adjustments": [
+      [
+        {
+          "leaf": "0x0",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EAX"
+        },
+        {
+          "replacements": "0x10",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x0",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EBX"
+        },
+        {
+          "replacements": "0x68747541",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x0",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "ECX"
+        },
+        {
+          "replacements": "0x444d4163",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x0",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EDX"
+        },
+        {
+          "replacements": "0x69746e65",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x1",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EAX"
+        },
+        {
+          "replacements": "0xaa0f02",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x1",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EBX"
+        },
+        {
+          "replacements": "0x580800",
+          "mask": "0xff000000"
+        }
+      ],
+      [
+        {
+          "leaf": "0x1",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "ECX"
+        },
+        {
+          "replacements": "0xf7fa3203",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x1",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EDX"
+        },
+        {
+          "replacements": "0x78bfbff",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x2",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EAX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x2",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EBX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x2",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "ECX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x2",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EDX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x3",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EAX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x3",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EBX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x3",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "ECX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x3",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EDX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x4",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EAX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x4",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EBX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x4",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "ECX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x4",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EDX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x5",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EAX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x5",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EBX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x5",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "ECX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x5",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EDX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x6",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EAX"
+        },
+        {
+          "replacements": "0x4",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x6",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EBX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x6",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "ECX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x6",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EDX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x7",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EAX"
+        },
+        {
+          "replacements": "0x1",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x7",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EBX"
+        },
+        {
+          "replacements": "0xf1bf07ab",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x7",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "ECX"
+        },
+        {
+          "replacements": "0x415fce",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x7",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EDX"
+        },
+        {
+          "replacements": "0xbc000010",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x7",
+          "sub_leaf": {
+            "start": "0x1",
+            "end": "0x1"
+          },
+          "register": "EAX"
+        },
+        {
+          "replacements": "0x20",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x7",
+          "sub_leaf": {
+            "start": "0x1",
+            "end": "0x1"
+          },
+          "register": "EBX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x7",
+          "sub_leaf": {
+            "start": "0x1",
+            "end": "0x1"
+          },
+          "register": "ECX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x7",
+          "sub_leaf": {
+            "start": "0x1",
+            "end": "0x1"
+          },
+          "register": "EDX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x8",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EAX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x8",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EBX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x8",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "ECX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x8",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EDX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x9",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EAX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x9",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EBX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x9",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "ECX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x9",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EDX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0xa",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EAX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0xa",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EBX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0xa",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "ECX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0xa",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EDX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0xb",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EAX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0xb",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EBX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0xb",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "ECX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0xb",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EDX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0xffffffff"
+        }
+      ],
+      [
+        {
+          "leaf": "0xc",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EAX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0xc",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EBX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0xc",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "ECX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0xc",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EDX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0xd",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EAX"
+        },
+        {
+          "replacements": "0x2e7",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0xd",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EBX"
+        },
+        {
+          "replacements": "0x988",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0xd",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "ECX"
+        },
+        {
+          "replacements": "0x988",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0xd",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EDX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0xd",
+          "sub_leaf": {
+            "start": "0x1",
+            "end": "0x1"
+          },
+          "register": "EAX"
+        },
+        {
+          "replacements": "0xf",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0xd",
+          "sub_leaf": {
+            "start": "0x1",
+            "end": "0x1"
+          },
+          "register": "EBX"
+        },
+        {
+          "replacements": "0x9b0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0xd",
+          "sub_leaf": {
+            "start": "0x1",
+            "end": "0x1"
+          },
+          "register": "ECX"
+        },
+        {
+          "replacements": "0x1800",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0xd",
+          "sub_leaf": {
+            "start": "0x1",
+            "end": "0x1"
+          },
+          "register": "EDX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0xd",
+          "sub_leaf": {
+            "start": "0x2",
+            "end": "0x2"
+          },
+          "register": "EAX"
+        },
+        {
+          "replacements": "0x100",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0xd",
+          "sub_leaf": {
+            "start": "0x2",
+            "end": "0x2"
+          },
+          "register": "EBX"
+        },
+        {
+          "replacements": "0x240",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0xd",
+          "sub_leaf": {
+            "start": "0x2",
+            "end": "0x2"
+          },
+          "register": "ECX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0xd",
+          "sub_leaf": {
+            "start": "0x2",
+            "end": "0x2"
+          },
+          "register": "EDX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0xd",
+          "sub_leaf": {
+            "start": "0x5",
+            "end": "0x5"
+          },
+          "register": "EAX"
+        },
+        {
+          "replacements": "0x40",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0xd",
+          "sub_leaf": {
+            "start": "0x5",
+            "end": "0x5"
+          },
+          "register": "EBX"
+        },
+        {
+          "replacements": "0x340",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0xd",
+          "sub_leaf": {
+            "start": "0x5",
+            "end": "0x5"
+          },
+          "register": "ECX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0xd",
+          "sub_leaf": {
+            "start": "0x5",
+            "end": "0x5"
+          },
+          "register": "EDX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0xd",
+          "sub_leaf": {
+            "start": "0x6",
+            "end": "0x6"
+          },
+          "register": "EAX"
+        },
+        {
+          "replacements": "0x200",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0xd",
+          "sub_leaf": {
+            "start": "0x6",
+            "end": "0x6"
+          },
+          "register": "EBX"
+        },
+        {
+          "replacements": "0x380",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0xd",
+          "sub_leaf": {
+            "start": "0x6",
+            "end": "0x6"
+          },
+          "register": "ECX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0xd",
+          "sub_leaf": {
+            "start": "0x6",
+            "end": "0x6"
+          },
+          "register": "EDX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0xd",
+          "sub_leaf": {
+            "start": "0x7",
+            "end": "0x7"
+          },
+          "register": "EAX"
+        },
+        {
+          "replacements": "0x400",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0xd",
+          "sub_leaf": {
+            "start": "0x7",
+            "end": "0x7"
+          },
+          "register": "EBX"
+        },
+        {
+          "replacements": "0x580",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0xd",
+          "sub_leaf": {
+            "start": "0x7",
+            "end": "0x7"
+          },
+          "register": "ECX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0xd",
+          "sub_leaf": {
+            "start": "0x7",
+            "end": "0x7"
+          },
+          "register": "EDX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0xd",
+          "sub_leaf": {
+            "start": "0x9",
+            "end": "0x9"
+          },
+          "register": "EAX"
+        },
+        {
+          "replacements": "0x8",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0xd",
+          "sub_leaf": {
+            "start": "0x9",
+            "end": "0x9"
+          },
+          "register": "EBX"
+        },
+        {
+          "replacements": "0x980",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0xd",
+          "sub_leaf": {
+            "start": "0x9",
+            "end": "0x9"
+          },
+          "register": "ECX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0xd",
+          "sub_leaf": {
+            "start": "0x9",
+            "end": "0x9"
+          },
+          "register": "EDX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0xd",
+          "sub_leaf": {
+            "start": "0xb",
+            "end": "0xb"
+          },
+          "register": "EAX"
+        },
+        {
+          "replacements": "0x10",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0xd",
+          "sub_leaf": {
+            "start": "0xb",
+            "end": "0xb"
+          },
+          "register": "EBX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0xd",
+          "sub_leaf": {
+            "start": "0xb",
+            "end": "0xb"
+          },
+          "register": "ECX"
+        },
+        {
+          "replacements": "0x1",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0xd",
+          "sub_leaf": {
+            "start": "0xb",
+            "end": "0xb"
+          },
+          "register": "EDX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0xd",
+          "sub_leaf": {
+            "start": "0xc",
+            "end": "0xc"
+          },
+          "register": "EAX"
+        },
+        {
+          "replacements": "0x18",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0xd",
+          "sub_leaf": {
+            "start": "0xc",
+            "end": "0xc"
+          },
+          "register": "EBX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0xd",
+          "sub_leaf": {
+            "start": "0xc",
+            "end": "0xc"
+          },
+          "register": "ECX"
+        },
+        {
+          "replacements": "0x1",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0xd",
+          "sub_leaf": {
+            "start": "0xc",
+            "end": "0xc"
+          },
+          "register": "EDX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0xe",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EAX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0xe",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EBX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0xe",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "ECX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0xe",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EDX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0xf",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EAX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0xf",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EBX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0xf",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "ECX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0xf",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EDX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x10",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EAX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x10",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EBX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x10",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "ECX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x10",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EDX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x40000000",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EAX"
+        },
+        {
+          "replacements": "0x40000001",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x40000000",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EBX"
+        },
+        {
+          "replacements": "0x4b4d564b",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x40000000",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "ECX"
+        },
+        {
+          "replacements": "0x564b4d56",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x40000000",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EDX"
+        },
+        {
+          "replacements": "0x4d",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x40000001",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EAX"
+        },
+        {
+          "replacements": "0x100fefb",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x40000001",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EBX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x40000001",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "ECX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x40000001",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EDX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x80000000",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EAX"
+        },
+        {
+          "replacements": "0x80000022",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x80000000",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EBX"
+        },
+        {
+          "replacements": "0x68747541",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x80000000",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "ECX"
+        },
+        {
+          "replacements": "0x444d4163",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x80000000",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EDX"
+        },
+        {
+          "replacements": "0x69746e65",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x80000001",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EAX"
+        },
+        {
+          "replacements": "0xaa0f02",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x80000001",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EBX"
+        },
+        {
+          "replacements": "0x40000000",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x80000001",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "ECX"
+        },
+        {
+          "replacements": "0xc003f7",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x80000001",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EDX"
+        },
+        {
+          "replacements": "0x2fd3fbff",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x80000002",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EAX"
+        },
+        {
+          "replacements": "0x20444d41",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x80000002",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EBX"
+        },
+        {
+          "replacements": "0x43595045",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x80000002",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "ECX"
+        },
+        {
+          "replacements": "0x36443920",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x80000002",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EDX"
+        },
+        {
+          "replacements": "0x38382034",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x80000003",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EAX"
+        },
+        {
+          "replacements": "0x726f432d",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x80000003",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EBX"
+        },
+        {
+          "replacements": "0x72502065",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x80000003",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "ECX"
+        },
+        {
+          "replacements": "0x7365636f",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x80000003",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EDX"
+        },
+        {
+          "replacements": "0x20726f73",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x80000004",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EAX"
+        },
+        {
+          "replacements": "0x20202020",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x80000004",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EBX"
+        },
+        {
+          "replacements": "0x20202020",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x80000004",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "ECX"
+        },
+        {
+          "replacements": "0x20202020",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x80000004",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EDX"
+        },
+        {
+          "replacements": "0x202020",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x80000005",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EAX"
+        },
+        {
+          "replacements": "0xff48ff40",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x80000005",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EBX"
+        },
+        {
+          "replacements": "0xff48ff40",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x80000005",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "ECX"
+        },
+        {
+          "replacements": "0x20080140",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x80000005",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EDX"
+        },
+        {
+          "replacements": "0x20080140",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x80000006",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EAX"
+        },
+        {
+          "replacements": "0x5c002200",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x80000006",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EBX"
+        },
+        {
+          "replacements": "0x6c004200",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x80000006",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "ECX"
+        },
+        {
+          "replacements": "0x4006140",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x80000006",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EDX"
+        },
+        {
+          "replacements": "0x5809140",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x80000007",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EAX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x80000007",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EBX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x80000007",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "ECX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x80000007",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EDX"
+        },
+        {
+          "replacements": "0x100",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x80000008",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EAX"
+        },
+        {
+          "replacements": "0x343934",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x80000008",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EBX"
+        },
+        {
+          "replacements": "0x530ad205",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x80000008",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "ECX"
+        },
+        {
+          "replacements": "0x8057",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x80000008",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EDX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x80000009",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EAX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x80000009",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EBX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x80000009",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "ECX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x80000009",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EDX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x8000000a",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EAX"
+        },
+        {
+          "replacements": "0x1",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x8000000a",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EBX"
+        },
+        {
+          "replacements": "0x8",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x8000000a",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "ECX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x8000000a",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EDX"
+        },
+        {
+          "replacements": "0x1201947b",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x8000000b",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EAX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x8000000b",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EBX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x8000000b",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "ECX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x8000000b",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EDX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x8000000c",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EAX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x8000000c",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EBX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x8000000c",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "ECX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x8000000c",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EDX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x8000000d",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EAX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x8000000d",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EBX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x8000000d",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "ECX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x8000000d",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EDX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x8000000e",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EAX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x8000000e",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EBX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x8000000e",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "ECX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x8000000e",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EDX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x8000000f",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EAX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x8000000f",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EBX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x8000000f",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "ECX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x8000000f",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EDX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x80000010",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EAX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x80000010",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EBX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x80000010",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "ECX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x80000010",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EDX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x80000011",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EAX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x80000011",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EBX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x80000011",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "ECX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x80000011",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EDX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x80000012",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EAX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x80000012",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EBX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x80000012",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "ECX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x80000012",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EDX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x80000013",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EAX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x80000013",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EBX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x80000013",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "ECX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x80000013",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EDX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x80000014",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EAX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x80000014",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EBX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x80000014",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "ECX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x80000014",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EDX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x80000015",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EAX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x80000015",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EBX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x80000015",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "ECX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x80000015",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EDX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x80000016",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EAX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x80000016",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EBX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x80000016",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "ECX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x80000016",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EDX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x80000017",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EAX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x80000017",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EBX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x80000017",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "ECX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x80000017",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EDX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x80000018",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EAX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x80000018",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EBX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x80000018",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "ECX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x80000018",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EDX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x80000019",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EAX"
+        },
+        {
+          "replacements": "0xf048f040",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x80000019",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EBX"
+        },
+        {
+          "replacements": "0xf0400000",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x80000019",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "ECX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x80000019",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EDX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x8000001a",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EAX"
+        },
+        {
+          "replacements": "0x6",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x8000001a",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EBX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x8000001a",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "ECX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x8000001a",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EDX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x8000001b",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EAX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x8000001b",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EBX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x8000001b",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "ECX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x8000001b",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EDX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x8000001c",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EAX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x8000001c",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EBX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x8000001c",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "ECX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x8000001c",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EDX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x8000001d",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EAX"
+        },
+        {
+          "replacements": "0x121",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x8000001d",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EBX"
+        },
+        {
+          "replacements": "0x1c0003f",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x8000001d",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "ECX"
+        },
+        {
+          "replacements": "0x3f",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x8000001d",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EDX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x8000001d",
+          "sub_leaf": {
+            "start": "0x1",
+            "end": "0x1"
+          },
+          "register": "EAX"
+        },
+        {
+          "replacements": "0x122",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x8000001d",
+          "sub_leaf": {
+            "start": "0x1",
+            "end": "0x1"
+          },
+          "register": "EBX"
+        },
+        {
+          "replacements": "0x1c0003f",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x8000001d",
+          "sub_leaf": {
+            "start": "0x1",
+            "end": "0x1"
+          },
+          "register": "ECX"
+        },
+        {
+          "replacements": "0x3f",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x8000001d",
+          "sub_leaf": {
+            "start": "0x1",
+            "end": "0x1"
+          },
+          "register": "EDX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x8000001d",
+          "sub_leaf": {
+            "start": "0x2",
+            "end": "0x2"
+          },
+          "register": "EAX"
+        },
+        {
+          "replacements": "0x143",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x8000001d",
+          "sub_leaf": {
+            "start": "0x2",
+            "end": "0x2"
+          },
+          "register": "EBX"
+        },
+        {
+          "replacements": "0x1c0003f",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x8000001d",
+          "sub_leaf": {
+            "start": "0x2",
+            "end": "0x2"
+          },
+          "register": "ECX"
+        },
+        {
+          "replacements": "0x7ff",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x8000001d",
+          "sub_leaf": {
+            "start": "0x2",
+            "end": "0x2"
+          },
+          "register": "EDX"
+        },
+        {
+          "replacements": "0x2",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x8000001d",
+          "sub_leaf": {
+            "start": "0x3",
+            "end": "0x3"
+          },
+          "register": "EAX"
+        },
+        {
+          "replacements": "0x1c163",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x8000001d",
+          "sub_leaf": {
+            "start": "0x3",
+            "end": "0x3"
+          },
+          "register": "EBX"
+        },
+        {
+          "replacements": "0x3c0003f",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x8000001d",
+          "sub_leaf": {
+            "start": "0x3",
+            "end": "0x3"
+          },
+          "register": "ECX"
+        },
+        {
+          "replacements": "0x3fff",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x8000001d",
+          "sub_leaf": {
+            "start": "0x3",
+            "end": "0x3"
+          },
+          "register": "EDX"
+        },
+        {
+          "replacements": "0x1",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x8000001d",
+          "sub_leaf": {
+            "start": "0x4",
+            "end": "0x4"
+          },
+          "register": "EAX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x8000001d",
+          "sub_leaf": {
+            "start": "0x4",
+            "end": "0x4"
+          },
+          "register": "EBX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x8000001d",
+          "sub_leaf": {
+            "start": "0x4",
+            "end": "0x4"
+          },
+          "register": "ECX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x8000001d",
+          "sub_leaf": {
+            "start": "0x4",
+            "end": "0x4"
+          },
+          "register": "EDX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x8000001e",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EAX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0xffffffff"
+        }
+      ],
+      [
+        {
+          "leaf": "0x8000001e",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EBX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0xff"
+        }
+      ],
+      [
+        {
+          "leaf": "0x8000001e",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "ECX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0xff"
+        }
+      ],
+      [
+        {
+          "leaf": "0x8000001e",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EDX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x8000001f",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EAX"
+        },
+        {
+          "replacements": "0x41a",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x8000001f",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EBX"
+        },
+        {
+          "replacements": "0x33",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x8000001f",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "ECX"
+        },
+        {
+          "replacements": "0x3ee",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x8000001f",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EDX"
+        },
+        {
+          "replacements": "0x3ef",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x80000020",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EAX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x80000020",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EBX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x80000020",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "ECX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x80000020",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EDX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x80000021",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EAX"
+        },
+        {
+          "replacements": "0x18000367",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x80000021",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EBX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x80000021",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "ECX"
+        },
+        {
+          "replacements": "0x6",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x80000021",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EDX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x80000022",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EAX"
+        },
+        {
+          "replacements": "0x1",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x80000022",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EBX"
+        },
+        {
+          "replacements": "0x6",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x80000022",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "ECX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        {
+          "leaf": "0x80000022",
+          "sub_leaf": {
+            "start": "0x0",
+            "end": "0x0"
+          },
+          "register": "EDX"
+        },
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ]
+    ]
+  },
+  "msr": {
+    "adjustments": [
+      [
+        "0x8b",
+        {
+          "replacements": "0xaa0021c",
+          "mask": "0x0"
+        }
+      ],
+      [
+        "0xce",
+        {
+          "replacements": "0x80000000",
+          "mask": "0x0"
+        }
+      ],
+      [
+        "0x10a",
+        {
+          "replacements": "0x400000000c000069",
+          "mask": "0x0"
+        }
+      ],
+      [
+        "0x345",
+        {
+          "replacements": "0x0",
+          "mask": "0x0"
+        }
+      ],
+      [
+        "0xc0011029",
+        {
+          "replacements": "0x2",
+          "mask": "0x0"
+        }
+      ]
+    ],
+    "required_msrs": [
+      "0x10",
+      "0x11",
+      "0x12",
+      "0x34",
+      "0x3b",
+      "0x48",
+      "0x8b",
+      "0x9e",
+      "0xce",
+      "0x10a",
+      "0x140",
+      "0x174",
+      "0x175",
+      "0x176",
+      "0x17a",
+      "0x17b",
+      "0x1a0",
+      "0x1d9",
+      "0x1db",
+      "0x1dc",
+      "0x1dd",
+      "0x1de",
+      "0x1fc",
+      "0x200",
+      "0x201",
+      "0x202",
+      "0x203",
+      "0x204",
+      "0x205",
+      "0x206",
+      "0x207",
+      "0x208",
+      "0x209",
+      "0x20a",
+      "0x20b",
+      "0x20c",
+      "0x20d",
+      "0x20e",
+      "0x20f",
+      "0x250",
+      "0x258",
+      "0x259",
+      "0x268",
+      "0x269",
+      "0x26a",
+      "0x26b",
+      "0x26c",
+      "0x26d",
+      "0x26e",
+      "0x26f",
+      "0x277",
+      "0x2ff",
+      "0x345",
+      "0x6a0",
+      "0x6a2",
+      "0x6a4",
+      "0x6a5",
+      "0x6a6",
+      "0x6a7",
+      "0x6a8",
+      "0x6e0",
+      "0xda0",
+      "0x40000000",
+      "0x40000001",
+      "0x40000002",
+      "0x40000003",
+      "0x40000010",
+      "0x40000020",
+      "0x40000021",
+      "0x40000022",
+      "0x40000023",
+      "0x40000073",
+      "0x40000080",
+      "0x400000b0",
+      "0x400000f1",
+      "0x400000f2",
+      "0x400000f3",
+      "0x400000f4",
+      "0x400000f5",
+      "0x400000ff",
+      "0x40000100",
+      "0x40000101",
+      "0x40000102",
+      "0x40000103",
+      "0x40000104",
+      "0x40000105",
+      "0x40000106",
+      "0x40000107",
+      "0x40000108",
+      "0x40000118",
+      "0x4b564d00",
+      "0x4b564d01",
+      "0x4b564d02",
+      "0x4b564d03",
+      "0x4b564d04",
+      "0x4b564d05",
+      "0x4b564d06",
+      "0x4b564d07",
+      "0xc0000081",
+      "0xc0000082",
+      "0xc0000083",
+      "0xc0000084",
+      "0xc0000102",
+      "0xc0000103",
+      "0xc0000104",
+      "0xc0000300",
+      "0xc0000301",
+      "0xc0000302",
+      "0xc0000303",
+      "0xc0010000",
+      "0xc0010001",
+      "0xc0010002",
+      "0xc0010003",
+      "0xc0010004",
+      "0xc0010005",
+      "0xc0010006",
+      "0xc0010007",
+      "0xc0010015",
+      "0xc0010117",
+      "0xc001011f",
+      "0xc0010200",
+      "0xc0010201",
+      "0xc0010202",
+      "0xc0010203",
+      "0xc0010204",
+      "0xc0010205",
+      "0xc0010206",
+      "0xc0010207",
+      "0xc0010208",
+      "0xc0010209",
+      "0xc001020a",
+      "0xc001020b",
+      "0xc0011029"
+    ]
+  }
+}
