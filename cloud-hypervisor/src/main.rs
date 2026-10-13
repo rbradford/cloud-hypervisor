@@ -14,6 +14,8 @@ use std::ptr::from_ref;
 use std::sync::mpsc::channel;
 use std::{any, cmp, env, io, num, process};
 
+#[cfg(target_arch = "x86_64")]
+use arch::x86_64::cpu_profile::CpuProfile;
 use clap::{ArgAction, ArgGroup, Parser, ValueEnum};
 use event_monitor::event;
 use libc::EFD_NONBLOCK;
@@ -150,6 +152,19 @@ enum Error {
     CreateExitEventFd(#[source] io::Error),
     #[error("Failed to open hypervisor interface (is hypervisor interface available?)")]
     CreateHypervisor(#[source] hypervisor::HypervisorError),
+    #[cfg(target_arch = "x86_64")]
+    #[error("Error generating CPU profile")]
+    GenerateCpuProfile(#[source] arch::Error),
+    #[cfg(target_arch = "x86_64")]
+    #[error("Error serializing CPU profile")]
+    SerializeCpuProfile(#[source] serde_json::Error),
+    #[cfg(target_arch = "x86_64")]
+    #[error("Error writing CPU profile {path:?}")]
+    WriteCpuProfile {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
     #[error("Failed to create main thread seccomp filter")]
     CreateSeccompFilter(#[source] seccompiler::Error),
     #[error("Failed to apply main thread seccomp filter")]
@@ -420,6 +435,14 @@ struct Cli {
         group = "vmm-config"
     )]
     gdb: Option<String>,
+    #[cfg(target_arch = "x86_64")]
+    #[arg(
+        long,
+        help = "Write the host CPU profile as JSON to a file and exit (x86-64/KVM)",
+        value_name = "PATH",
+        conflicts_with_all = ["vm-config", "vm-payload", "vmm-config", "version"]
+    )]
+    generate_cpu_profile: Option<PathBuf>,
     #[arg(
         long,
         help = GenericVhostUserConfig::SYNTAX,
@@ -723,6 +746,18 @@ fn parse_api_socket(cmd_arguments: &Cli) -> Result<(Option<String>, Option<RawFd
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+fn generate_cpu_profile(path: &Path) -> Result<(), Error> {
+    let hypervisor = hypervisor::new().map_err(Error::CreateHypervisor)?;
+    let profile = CpuProfile::generate(hypervisor.as_ref()).map_err(Error::GenerateCpuProfile)?;
+    let mut json = serde_json::to_string_pretty(&profile).map_err(Error::SerializeCpuProfile)?;
+    json.push('\n');
+    fs::write(path, json).map_err(|source| Error::WriteCpuProfile {
+        path: path.to_owned(),
+        source,
+    })
+}
+
 fn start_vmm(
     cmd_arguments: &Cli,
     api_socket_path: &Option<String>,
@@ -796,6 +831,11 @@ fn start_vmm(
                 }
             }
         }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    if let Some(path) = &cmd_arguments.generate_cpu_profile {
+        return generate_cpu_profile(path);
     }
 
     let shutdown_action = cmd_arguments.guest_shutdown_action();
@@ -1164,6 +1204,8 @@ mod tests {
     use std::ptr::from_mut;
     use std::{assert_matches, thread};
 
+    #[cfg(target_arch = "x86_64")]
+    use clap::error::ErrorKind;
     use clap::{CommandFactory, Parser};
     use vmm::config::VmParams;
     #[cfg(target_arch = "x86_64")]
@@ -1286,6 +1328,54 @@ mod tests {
             args.extend(options);
             let error = Cli::try_parse_from(&args).unwrap_err();
             assert_eq!(error.kind(), expected_error, "args: {args:?}");
+        }
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    #[test]
+    fn test_generate_cpu_profile_arguments() {
+        for args in [
+            vec![
+                "cloud-hypervisor",
+                "--generate-cpu-profile",
+                "cpu_profile.json",
+            ],
+            vec![
+                "cloud-hypervisor",
+                "--generate-cpu-profile",
+                "cpu_profile.json",
+                "-v",
+            ],
+        ] {
+            let matches = Cli::try_parse_from(args).unwrap();
+            assert_eq!(
+                matches.generate_cpu_profile.unwrap(),
+                PathBuf::from("cpu_profile.json")
+            );
+        }
+        for args in [
+            vec!["cloud-hypervisor", "--generate-cpu-profile"],
+            vec!["cloud-hypervisor", "--generate-cpu-profile", "-v"],
+        ] {
+            Cli::try_parse_from(args).unwrap_err();
+        }
+        for other in [
+            vec!["--kernel", "/kernel"],
+            vec!["--cpus", "boot=2"],
+            vec!["--api-socket", "/api.sock"],
+            vec!["--restore", "source_url=file:///snapshot"],
+            vec!["--version"],
+        ] {
+            let mut args = vec![
+                "cloud-hypervisor",
+                "--generate-cpu-profile",
+                "cpu_profile.json",
+            ];
+            args.extend(other);
+            assert_eq!(
+                Cli::try_parse_from(args).unwrap_err().kind(),
+                ErrorKind::ArgumentConflict
+            );
         }
     }
 

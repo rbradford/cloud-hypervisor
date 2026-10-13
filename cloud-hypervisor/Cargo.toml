@@ -42,6 +42,9 @@ zbus = { workspace = true, features = [
   "blocking-api",
 ], optional = true }
 
+[target.'cfg(target_arch = "x86_64")'.dependencies]
+arch = { path = "../arch" }
+
 [dev-dependencies]
 block = { path = "../block" }
 dirs = { workspace = true }

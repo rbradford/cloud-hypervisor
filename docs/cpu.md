@@ -261,7 +261,19 @@ support `host` only.
 
 CLI selectors are case-insensitive; the file path retains its original case.
 
-Load a profile with:
+Generate a profile from the host's virtualizable CPU with:
+
+```shell
+cloud-hypervisor --generate-cpu-profile cpu_profile.json
+```
+
+This command requires access to `/dev/kvm`, writes JSON to the specified file,
+replacing any existing contents, and exits without starting a VM. Logging
+options are supported; diagnostics go to standard error unless a log file is
+selected. The generator captures AMX capabilities when the host supports them.
+The VM must still enable AMX with `features=amx` to expose them to the guest.
+
+Load the generated profile with:
 
 ```shell
 --cpus boot=2,profile=path:/path/to/cpu_profile.json
