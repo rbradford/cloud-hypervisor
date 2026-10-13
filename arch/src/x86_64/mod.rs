@@ -188,6 +188,9 @@ pub enum Error {
     #[error("Custom CPU profiles are not supported by {0:?}")]
     CpuProfileUnsupportedHypervisor(hypervisor::HypervisorType),
 
+    #[error("Error enabling AMX for CPU profile generation")]
+    CpuProfileAmx(#[source] HypervisorError),
+
     // Error writing EBDA address
     #[error("Error writing EBDA address")]
     EbdaSetup(#[source] vm_memory::GuestMemoryError),

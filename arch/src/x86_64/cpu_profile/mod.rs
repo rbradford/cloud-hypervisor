@@ -31,6 +31,7 @@ const TILEDATA_MASK: u32 = 1_u32 << AMX_TILEDATA_BIT;
 const VMX_FEATURE_MSR_RANGE: RangeInclusive<u32> = MSR_IA32_VMX_BASIC..=MSR_IA32_VMX_VMFUNC;
 
 pub mod cpuid_adjustments;
+mod generate;
 pub mod msr_adjustments;
 
 /// CPUID and MSR adjustments describing a CPU profile.
