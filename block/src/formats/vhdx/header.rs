@@ -376,6 +376,7 @@ impl VhdxHeader {
 
     pub(super) fn update(&mut self, f: &AlignedFile) -> Result<()> {
         let mut header = self.header;
+        let file_write_guid = Uuid::new_v4().as_u128();
         let mut offset = self.header_offset;
         for _ in 0..2 {
             offset = if offset == HEADER_1_START {
@@ -383,7 +384,7 @@ impl VhdxHeader {
             } else {
                 HEADER_1_START
             };
-            header = Header::update_header(f, &header, true, 0, offset)?;
+            header = Header::update_header(f, &header, true, file_write_guid, offset)?;
         }
         self.header = header;
         self.header_offset = offset;
