@@ -221,7 +221,7 @@ impl RegionTableHeader {
 
 /// Returns `true` if the half-open byte ranges `[a_start, a_end)` and
 /// `[b_start, b_end)` overlap.
-fn ranges_overlap(a_start: u64, a_end: u64, b_start: u64, b_end: u64) -> bool {
+pub(super) fn ranges_overlap(a_start: u64, a_end: u64, b_start: u64, b_end: u64) -> bool {
     a_start < a_end && b_start < b_end && a_start < b_end && b_start < a_end
 }
 
