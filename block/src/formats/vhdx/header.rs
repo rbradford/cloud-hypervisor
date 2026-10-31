@@ -392,7 +392,7 @@ impl VhdxHeader {
 
     /// A non-zero log GUID means a log is present and may need replay.
     pub(super) fn has_active_log(&self) -> bool {
-        self.header.log_guid != 0 && self.header.log_length != 0
+        self.header.log_guid != 0
     }
 }
 
