@@ -375,19 +375,18 @@ impl VhdxHeader {
     }
 
     pub(super) fn update(&mut self, f: &AlignedFile) -> Result<()> {
-        let mut header = self.header;
         let file_write_guid = Uuid::new_v4().as_u128();
-        let mut offset = self.header_offset;
         for _ in 0..2 {
-            offset = if offset == HEADER_1_START {
+            let offset = if self.header_offset == HEADER_1_START {
                 HEADER_2_START
             } else {
                 HEADER_1_START
             };
-            header = Header::update_header(f, &header, true, file_write_guid, offset)?;
+            let header = Header::update_header(f, &self.header, true, file_write_guid, offset)?;
+            f.sync_all().map_err(VhdxHeaderError::WriteHeader)?;
+            self.header = header;
+            self.header_offset = offset;
         }
-        self.header = header;
-        self.header_offset = offset;
         Ok(())
     }
 
