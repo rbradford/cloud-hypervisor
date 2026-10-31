@@ -241,7 +241,7 @@ impl RegionInfo {
         let mut offset = 0;
         let mut region_entries = BTreeMap::new();
 
-        let mut buffer = [0; REGION_SIZE as usize];
+        let mut buffer = [0; REGION_SIZE as usize - size_of::<RegionTableHeader>()];
         // Read after the Region Table Header
         f.read_exact_at(
             &mut buffer,
