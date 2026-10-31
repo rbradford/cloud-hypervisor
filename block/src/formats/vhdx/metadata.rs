@@ -63,6 +63,8 @@ const METADATA_LENGTH_MAX: u32 = 1 << 20; // 1 MiB
 
 #[derive(Error, Debug)]
 pub enum VhdxMetadataError {
+    #[error("Metadata item GUID is not unique")]
+    DuplicateMetadataItem,
     #[error("Invalid block size count")]
     InvalidBlockSize,
     #[error("Invalid disk size {0}")]
@@ -210,6 +212,9 @@ impl DiskSpec {
 
             if (metadata_entry.flag_bits & METADATA_FLAGS_IS_REQUIRED) == 0 {
                 return Err(VhdxMetadataError::UnsupportedFlag);
+            }
+            if metadata_presence & presence != 0 {
+                return Err(VhdxMetadataError::DuplicateMetadataItem);
             }
             metadata_presence |= presence;
             offset += size_of::<MetadataTableEntry>();
