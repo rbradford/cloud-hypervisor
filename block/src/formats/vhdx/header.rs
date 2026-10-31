@@ -64,8 +64,6 @@ pub enum VhdxHeaderError {
     RegionEntryOverflow(u64 /* start */, usize /* length */),
     #[error("Overlapping regions found")]
     RegionOverlap,
-    #[error("Reserved region has non-zero value")]
-    ReservedIsNonZero,
     #[error("Header sequence number would overflow")]
     SequenceNumberOverflow,
     #[error("We do not recognize this entry")]
@@ -191,7 +189,7 @@ struct RegionTableHeader {
     pub signature: u32,
     pub checksum: u32,
     pub entry_count: u32,
-    pub reserved: u32,
+    pub _reserved: u32,
 }
 
 impl RegionTableHeader {
@@ -215,10 +213,6 @@ impl RegionTableHeader {
 
         if region_table_header.entry_count > 2047 {
             return Err(VhdxHeaderError::InvalidEntryCount);
-        }
-
-        if region_table_header.reserved != 0 {
-            return Err(VhdxHeaderError::ReservedIsNonZero);
         }
 
         Ok(region_table_header)
