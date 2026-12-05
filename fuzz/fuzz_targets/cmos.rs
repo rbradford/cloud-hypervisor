@@ -3,8 +3,6 @@
 // SPDX-License-Identifier: Apache-2.0
 
 #![no_main]
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
 
 use devices::legacy::Cmos;
 use libc::EFD_NONBLOCK;
@@ -30,12 +28,11 @@ fuzz_target!(|bytes: &[u8]| -> Corpus {
     below_4g.copy_from_slice(&bytes[0..8]);
     above_4g.copy_from_slice(&bytes[8..16]);
 
-    let vcpus_kill_signalled = Arc::new(AtomicBool::new(false));
     let mut cmos = Cmos::new(
         u64::from_le_bytes(below_4g),
         u64::from_le_bytes(above_4g),
         EventFd::new(EFD_NONBLOCK).unwrap(),
-        Arc::clone(&vcpus_kill_signalled),
+        devices::GuestLifecycleSignal::default(),
         None,
     );
 
@@ -53,9 +50,7 @@ fuzz_target!(|bytes: &[u8]| -> Corpus {
     let mut out = [0];
     cmos.read(0, 1, &mut out);
 
-    // Exercise reset path. Signal the flag up front so the device's spin loop
-    // exits on its first check instead of sleeping.
-    vcpus_kill_signalled.store(true, Ordering::SeqCst);
+    // Exercise the reset path.
     cmos.write(0, 0, &[0x8f]);
     cmos.write(0, 1, &[0]);
 

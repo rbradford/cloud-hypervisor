@@ -2287,12 +2287,11 @@ impl DeviceManager {
         guest_exit_evt: EventFd,
         snapshot: Option<&Snapshot>,
     ) -> DeviceManagerResult<Option<Arc<Mutex<devices::AcpiGedDevice>>>> {
-        let vcpus_kill_signalled =
-            Arc::clone(self.cpu_manager.lock().unwrap().vcpus_kill_signalled());
+        let lifecycle = self.cpu_manager.lock().unwrap().guest_lifecycle_signal();
         let shutdown_device = Arc::new(Mutex::new(devices::AcpiShutdownDevice::new(
             guest_exit_evt,
             reset_evt,
-            vcpus_kill_signalled,
+            lifecycle,
         )));
 
         self.bus_devices
@@ -2410,12 +2409,11 @@ impl DeviceManager {
         reset_evt: EventFd,
         snapshot: Option<&Snapshot>,
     ) -> DeviceManagerResult<()> {
-        let vcpus_kill_signalled =
-            Arc::clone(self.cpu_manager.lock().unwrap().vcpus_kill_signalled());
+        let lifecycle = self.cpu_manager.lock().unwrap().guest_lifecycle_signal();
         // Add a shutdown device (i8042)
         let i8042 = Arc::new(Mutex::new(legacy::I8042Device::new(
             reset_evt.try_clone().unwrap(),
-            Arc::clone(&vcpus_kill_signalled),
+            lifecycle.clone(),
         )));
 
         self.bus_devices
@@ -2444,7 +2442,7 @@ impl DeviceManager {
                 mem_below_4g,
                 mem_above_4g,
                 reset_evt,
-                vcpus_kill_signalled,
+                lifecycle,
                 state_from_id(snapshot, legacy::CMOS_SNAPSHOT_ID)
                     .map_err(DeviceManagerError::RestoreGetState)?,
             )));
