@@ -393,6 +393,15 @@ Hypervisor makes every possible effort to resume the VM on the source and keep
 it usable.
 
 
+## Guest reset and shutdown during migration
+
+The source defers guest reset and shutdown requests while a migration is in
+progress. On success, the destination applies the pending request using its
+guest reset or shutdown policy. If the source can recover the VM after a
+failure or cancellation, it applies the request locally. If an older receiver
+cannot accept a pending request, the migration fails before transferring VM
+ownership and the source handles the request.
+
 ## Version Compatibility
 
 Starting with `v54`, Cloud Hypervisor guarantees migration compatibility from

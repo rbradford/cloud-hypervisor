@@ -746,11 +746,50 @@ pub enum GuestResetAction {
     ShutdownVm,
 }
 
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Eq, Serialize)]
+enum GuestLifecycleEvent {
+    Reset,
+    Shutdown,
+}
+
+const GUEST_LIFECYCLE_EVENT_SNAPSHOT_ID: &str = "__guest_lifecycle_event";
+
+struct GuestLifecycleEvents {
+    reset: EventFd,
+    shutdown: EventFd,
+    pending: Mutex<Option<GuestLifecycleEvent>>,
+}
+
+impl GuestLifecycleEvents {
+    fn collect(&self) -> io::Result<Option<GuestLifecycleEvent>> {
+        let mut pending = self.pending.lock().unwrap();
+        for (event, fd) in [
+            (GuestLifecycleEvent::Reset, &self.reset),
+            (GuestLifecycleEvent::Shutdown, &self.shutdown),
+        ] {
+            match fd.read() {
+                Ok(_) => {
+                    // Shut down if the guest sent both requests.
+                    if pending.is_none() || event == GuestLifecycleEvent::Shutdown {
+                        *pending = Some(event);
+                    }
+                }
+                Err(error) if error.kind() == io::ErrorKind::WouldBlock => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(*pending)
+    }
+
+    fn take(&self) -> Option<GuestLifecycleEvent> {
+        self.pending.lock().unwrap().take()
+    }
+}
+
 pub struct Vmm {
     epoll: EpollContext,
     exit_evt: EventFd,
-    reset_evt: EventFd,
-    guest_exit_evt: EventFd,
+    guest_lifecycle: Arc<GuestLifecycleEvents>,
     api_evt: EventFd,
     #[cfg(feature = "guest_debug")]
     debug_evt: EventFd,
@@ -817,10 +856,11 @@ enum ReceiveMigrationState {
     StateReceived {
         /// The timestamp where the VMM started to receive the final state.
         state_receive_begin: Instant,
+        pending_event: Option<GuestLifecycleEvent>,
     },
 
     /// The migration is successful.
-    Completed,
+    Completed(Option<GuestLifecycleEvent>),
 }
 
 impl ReceiveMigrationState {
@@ -831,7 +871,7 @@ impl ReceiveMigrationState {
             ReceiveMigrationState::MemoryFdsReceived(_) => "MemoryFdsReceived",
             ReceiveMigrationState::Configured(_) => "Configured",
             ReceiveMigrationState::StateReceived { .. } => "StateReceived",
-            ReceiveMigrationState::Completed => "Completed",
+            ReceiveMigrationState::Completed(_) => "Completed",
         }
     }
 }
@@ -987,8 +1027,11 @@ impl Vmm {
         Ok(Vmm {
             epoll,
             exit_evt,
-            reset_evt,
-            guest_exit_evt,
+            guest_lifecycle: Arc::new(GuestLifecycleEvents {
+                reset: reset_evt,
+                shutdown: guest_exit_evt,
+                pending: Mutex::new(None),
+            }),
             api_evt,
             #[cfg(feature = "guest_debug")]
             debug_evt,
@@ -1148,11 +1191,13 @@ impl Vmm {
             },
             StateReceived {
                 state_receive_begin,
+                pending_event,
             } => match req.command() {
                 Command::CompletePaused => {
                     debug!("Migration (incoming): Receiving final state of a paused VM");
-                    Ok(Completed)
+                    Ok(Completed(pending_event))
                 }
+                Command::Complete if pending_event.is_some() => Ok(Completed(pending_event)),
                 Command::Complete => {
                     let vm = self
                         .vm
@@ -1173,11 +1218,11 @@ impl Vmm {
                         "Migration (incoming): Receiving final state and resuming the VM took {}ms",
                         state_receive_begin.elapsed().as_millis()
                     );
-                    Ok(Completed)
+                    Ok(Completed(None))
                 }
                 c => invalid_command(state_name, c),
             },
-            Completed => {
+            Completed(_) => {
                 unreachable!("Performed a step on the finished state machine")
             }
         }
@@ -1188,7 +1233,7 @@ impl Vmm {
         &mut self,
         mut listener: ReceiveListener,
         receive_data_migration: &mut VmReceiveMigrationData,
-    ) -> result::Result<(), MigratableError> {
+    ) -> result::Result<Option<GuestLifecycleEvent>, MigratableError> {
         event!("vm", "migration-receive-ready");
         // Accept the connection and get the socket
         let mut socket = listener.accept()?;
@@ -1201,7 +1246,7 @@ impl Vmm {
         event!("vm", "migration-receive-starting");
         let mut state = ReceiveMigrationState::Established;
 
-        while !matches!(state, ReceiveMigrationState::Completed) {
+        while !matches!(state, ReceiveMigrationState::Completed(_)) {
             let req = Request::read_from(&mut socket).map_err(|e| {
                 let hint = match &e {
                     MigratableError::MigrateSocket(io_error)
@@ -1245,7 +1290,12 @@ impl Vmm {
                 .with_context(|| format!("Migration command {:?} failed", req.command()))
                 .map_err(MigratableError::MigrateReceive)?;
 
-            Response::ok()
+            let response = if req.command() == Command::Start {
+                Response::migration_started()
+            } else {
+                Response::ok()
+            };
+            response
                 .write_to(&mut socket)
                 .with_context(|| format!("Failed to acknowledge command {:?}", req.command()))
                 .map_err(MigratableError::MigrateReceive)?;
@@ -1257,8 +1307,8 @@ impl Vmm {
         }
 
         match state {
-            ReceiveMigrationState::Completed => Ok(()),
-            _ => unreachable!("loop only exits in Completed or Aborted"),
+            ReceiveMigrationState::Completed(pending_event) => Ok(pending_event),
+            _ => unreachable!("loop only exits in Completed"),
         }
     }
 
@@ -1302,7 +1352,7 @@ impl Vmm {
         // The fault connection is in hand, so stop the accept thread.
         config_data.connections.cleanup()?;
 
-        let (recv_state_dur, restore_vm_dur) =
+        let (recv_state_dur, restore_vm_dur, pending_event) =
             self.vm_receive_state(req, socket, config_data.memory_manager, clock_restore_mode)?;
         debug!(
             "Migration (incoming): recv_snapshot:{}ms restore:{}ms",
@@ -1312,6 +1362,7 @@ impl Vmm {
 
         Ok(ReceiveMigrationState::StateReceived {
             state_receive_begin,
+            pending_event,
         })
     }
 
@@ -1456,6 +1507,7 @@ impl Vmm {
         (
             Duration, /* state receive + deserialize */
             Duration, /* restoring */
+            Option<GuestLifecycleEvent>,
         ),
         MigratableError,
     >
@@ -1473,6 +1525,9 @@ impl Vmm {
                 .map_err(MigratableError::MigrateReceive)
         })?;
 
+        let pending_event =
+            vm_migration::state_from_id(Some(&snapshot), GUEST_LIFECYCLE_EVENT_SNAPSHOT_ID)?;
+
         if let Some(memory_snapshot) = snapshot.snapshots.get(MEMORY_MANAGER_SNAPSHOT_ID) {
             mm.lock().unwrap().restore_state(memory_snapshot)?;
         }
@@ -1483,12 +1538,14 @@ impl Vmm {
             .context("Error cloning exit EventFd")
             .map_err(MigratableError::MigrateReceive)?;
         let reset_evt = self
-            .reset_evt
+            .guest_lifecycle
+            .reset
             .try_clone()
             .context("Error cloning reset EventFd")
             .map_err(MigratableError::MigrateReceive)?;
         let guest_exit_evt = self
-            .guest_exit_evt
+            .guest_lifecycle
+            .shutdown
             .try_clone()
             .context("Error cloning guest exit EventFd")
             .map_err(MigratableError::MigrateReceive)?;
@@ -1551,7 +1608,7 @@ impl Vmm {
 
         self.vm = VmOwnership::Owned(vm);
 
-        Ok((receive_duration, restore_duration))
+        Ok((receive_duration, restore_duration, pending_event))
     }
 
     /// Performs the initial memory transmission (iteration zero) plus a
@@ -1765,6 +1822,7 @@ impl Vmm {
         seccomp_filters: &MigrationSeccompFilters,
         vm_moved_to_destination: &mut bool,
         cancel_migration: &Arc<AtomicBool>,
+        guest_lifecycle: &GuestLifecycleEvents,
     ) -> result::Result<(), MigratableError> {
         // State machine that is updated with more context as we progress.
         let mut ctx = OngoingMigrationContext::new();
@@ -1778,9 +1836,8 @@ impl Vmm {
         )?;
 
         // Start the migration
-        transport::send_request_expect_ok(
-            &mut socket,
-            Request::start(),
+        Request::start().write_to(&mut socket)?;
+        let start_response = Response::read_from(&mut socket)?.ok_or_fatal_error(
             MigratableError::MigrateSend(anyhow!("Error starting migration")),
         )?;
 
@@ -1881,6 +1938,18 @@ impl Vmm {
             return Err(MigratableError::Cancelled);
         }
 
+        // Pausing the VM quiesces both vCPUs and device workers. Collect any
+        // request still in an eventfd before the VMM thread has seen it.
+        let pending_event = guest_lifecycle
+            .collect()
+            .context("Failed reading guest lifecycle events")
+            .map_err(MigratableError::MigrateSend)?;
+        if pending_event.is_some() && !start_response.supports_guest_lifecycle_events() {
+            return Err(MigratableError::MigrateSend(anyhow!(
+                "Destination cannot receive a pending guest lifecycle event"
+            )));
+        }
+
         // We release the locks early to enable locking them on the destination host.
         // The VM is already stopped.
         // Keep the locks held if the source VM must be preserved.
@@ -1919,7 +1988,13 @@ impl Vmm {
 
         let (vm_snapshot, snapshot_duration) = measure_ok(|| {
             // Capture snapshot. This may have side effects, e.g. vhost-user backend inflight drain
-            let snapshot = vm.snapshot()?;
+            let mut snapshot = vm.snapshot()?;
+            if let Some(event) = pending_event {
+                snapshot.add_snapshot(
+                    GUEST_LIFECYCLE_EVENT_SNAPSHOT_ID.to_string(),
+                    Snapshot::new_from_state(&event)?,
+                );
+            }
 
             // One final memory iteration to handle side effects from snapshot.
             if matches!(memory_mode, MigrationMode::Precopy) {
@@ -2144,9 +2219,14 @@ impl Vmm {
                     Some(pre_create_console_devices(self).map_err(VmError::CreateConsoleDevices)?);
 
                 let exit_evt = self.exit_evt.try_clone().map_err(VmError::EventFdClone)?;
-                let reset_evt = self.reset_evt.try_clone().map_err(VmError::EventFdClone)?;
+                let reset_evt = self
+                    .guest_lifecycle
+                    .reset
+                    .try_clone()
+                    .map_err(VmError::EventFdClone)?;
                 let guest_exit_evt = self
-                    .guest_exit_evt
+                    .guest_lifecycle
+                    .shutdown
                     .try_clone()
                     .map_err(VmError::EventFdClone)?;
                 #[cfg(feature = "guest_debug")]
@@ -2195,7 +2275,7 @@ impl Vmm {
     }
 
     /// Handles the outcome of the migration worker thread.
-    fn check_migration(&mut self) {
+    fn check_migration(&mut self) -> Result<()> {
         #[expect(clippy::panic, reason = "only called during a migration")]
         let VmOwnership::Migration {
             migration_worker_handle,
@@ -2212,6 +2292,12 @@ impl Vmm {
             vm_moved_to_destination,
         } = migration_worker_handle.join();
 
+        let guest_event = self.guest_lifecycle.collect().map_err(Error::EventFdRead)?;
+        if vm_moved_to_destination {
+            // Do not replay a request the peer may already have handled.
+            self.guest_lifecycle.take();
+        }
+
         let mut try_resume_vm_after_failed_migration = |mut vm: Vm| {
             if let Err(e) = vm.notify_failed_migration() {
                 warn!(
@@ -2221,7 +2307,10 @@ impl Vmm {
             }
 
             // A late failure may leave the VM paused.
-            if initial_vm_state == VmState::Running && vm.get_state() == VmState::Paused {
+            if guest_event.is_none()
+                && initial_vm_state == VmState::Running
+                && vm.get_state() == VmState::Paused
+            {
                 match vm.resume() {
                     Ok(_) => {
                         info!("Resumed VM successfully after failed migration");
@@ -2249,7 +2338,13 @@ impl Vmm {
 
         match migration_res {
             Ok(()) if config.preserve_source => {
-                // Give the source VM back to the VMM.
+                // The source can be resumed without waiting for the
+                // lifecycle event that was handed off to the destination.
+                vm.cpu_manager()
+                    .lock()
+                    .unwrap()
+                    .guest_lifecycle_signal()
+                    .clear();
                 self.vm = VmOwnership::Owned(vm);
             }
             Ok(()) => {
@@ -2271,10 +2366,12 @@ impl Vmm {
             Err(e) => {
                 error!("Migration failed: {}", flatten_error_chain_to_string(&e));
 
-                if matches!(config.memory_mode, MigrationMode::Postcopy) && vm_moved_to_destination
+                if vm_moved_to_destination
+                    && (matches!(config.memory_mode, MigrationMode::Postcopy)
+                        || guest_event.is_some())
                 {
                     warn!(
-                        "Postcopy migration failed after the VM was already moved to the new location: recovery impossible"
+                        "Migration failed after VM ownership was transferred: recovery impossible"
                     );
                     self.vm = VmOwnership::None;
                     let mut vm = vm;
@@ -2284,6 +2381,31 @@ impl Vmm {
                 }
             }
         }
+        Ok(())
+    }
+
+    fn apply_guest_lifecycle_event(&mut self) -> Result<bool> {
+        if matches!(self.vm, VmOwnership::Migration { .. }) {
+            return Ok(false);
+        }
+
+        let action = match self.guest_lifecycle.take() {
+            Some(GuestLifecycleEvent::Reset) => self.reset_action,
+            Some(GuestLifecycleEvent::Shutdown) => match self.shutdown_action {
+                GuestShutdownAction::ExitVmm => GuestResetAction::ExitVmm,
+                GuestShutdownAction::ShutdownVm => GuestResetAction::ShutdownVm,
+            },
+            None => return Ok(false),
+        };
+        match action {
+            GuestResetAction::ResetVm => self.vm_reboot().map_err(Error::VmReboot)?,
+            GuestResetAction::ShutdownVm => self.vm_shutdown().map_err(Error::VmShutdown)?,
+            GuestResetAction::ExitVmm => {
+                self.vmm_shutdown().map_err(Error::VmmShutdown)?;
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     fn control_loop(
@@ -2296,7 +2418,15 @@ impl Vmm {
         let mut events = vec![epoll::Event::new(epoll::Events::empty(), 0); EPOLL_EVENTS_LEN];
         let epoll_fd = self.epoll.as_raw_fd();
 
+        let mut exit_requested = false;
         'outer: loop {
+            if exit_requested && !matches!(self.vm, VmOwnership::Migration { .. }) {
+                self.vmm_shutdown().map_err(Error::VmmShutdown)?;
+                break;
+            }
+            if self.apply_guest_lifecycle_event()? {
+                break;
+            }
             let num_events = match epoll::wait(epoll_fd, -1, &mut events[..]) {
                 Ok(res) => res,
                 Err(e) => {
@@ -2323,43 +2453,23 @@ impl Vmm {
                     }
                     EpollDispatch::Exit => {
                         info!("VMM exit event");
-                        // Consume the event.
                         self.exit_evt.read().map_err(Error::EventFdRead)?;
-                        // TODO: Future follow-up must resolve lifecycle handling while migrating.
-                        self.vmm_shutdown().map_err(Error::VmmShutdown)?;
-
-                        break 'outer;
-                    }
-                    EpollDispatch::Reset => {
-                        info!("VM reset event");
-                        // Consume the event.
-                        self.reset_evt.read().map_err(Error::EventFdRead)?;
-                        // TODO: Future follow-up must resolve lifecycle handling while migrating.
-                        match self.reset_action {
-                            GuestResetAction::ResetVm => {
-                                self.vm_reboot().map_err(Error::VmReboot)?;
-                            }
-                            GuestResetAction::ExitVmm => {
-                                self.vmm_shutdown().map_err(Error::VmmShutdown)?;
-                                break 'outer;
-                            }
-                            GuestResetAction::ShutdownVm => {
-                                self.vm_shutdown().map_err(Error::VmShutdown)?;
-                            }
+                        if let VmOwnership::Migration {
+                            migration_worker_handle,
+                            ..
+                        } = &self.vm
+                        {
+                            exit_requested = true;
+                            migration_worker_handle.try_cancel_migration();
+                        } else {
+                            self.vmm_shutdown().map_err(Error::VmmShutdown)?;
+                            break 'outer;
                         }
                     }
-                    EpollDispatch::GuestExit => {
-                        info!("VM guest exit event");
-                        self.guest_exit_evt.read().map_err(Error::EventFdRead)?;
-                        // TODO: Future follow-up must resolve lifecycle handling while migrating.
-                        match self.shutdown_action {
-                            GuestShutdownAction::ExitVmm => {
-                                self.vmm_shutdown().map_err(Error::VmmShutdown)?;
-                                break 'outer;
-                            }
-                            GuestShutdownAction::ShutdownVm => {
-                                self.vm_shutdown().map_err(Error::VmShutdown)?;
-                            }
+                    EpollDispatch::Reset | EpollDispatch::GuestExit => {
+                        self.guest_lifecycle.collect().map_err(Error::EventFdRead)?;
+                        if !exit_requested && self.apply_guest_lifecycle_event()? {
+                            break 'outer;
                         }
                     }
                     EpollDispatch::ActivateVirtioDevices => {
@@ -2427,7 +2537,7 @@ impl Vmm {
                         self.check_migration_evt
                             .read()
                             .map_err(Error::EventFdRead)?;
-                        self.check_migration();
+                        self.check_migration()?;
                     }
                 }
             }
@@ -2552,9 +2662,14 @@ impl RequestHandler for Vmm {
 
                     // Create a new VM if we don't have one yet.
                     let exit_evt = self.exit_evt.try_clone().map_err(VmError::EventFdClone)?;
-                    let reset_evt = self.reset_evt.try_clone().map_err(VmError::EventFdClone)?;
+                    let reset_evt = self
+                        .guest_lifecycle
+                        .reset
+                        .try_clone()
+                        .map_err(VmError::EventFdClone)?;
                     let guest_exit_evt = self
-                        .guest_exit_evt
+                        .guest_lifecycle
+                        .shutdown
                         .try_clone()
                         .map_err(VmError::EventFdClone)?;
                     #[cfg(feature = "guest_debug")]
@@ -2760,9 +2875,14 @@ impl RequestHandler for Vmm {
         let _ = self.console_info.take();
 
         let exit_evt = self.exit_evt.try_clone().map_err(VmError::EventFdClone)?;
-        let reset_evt = self.reset_evt.try_clone().map_err(VmError::EventFdClone)?;
+        let reset_evt = self
+            .guest_lifecycle
+            .reset
+            .try_clone()
+            .map_err(VmError::EventFdClone)?;
         let guest_exit_evt = self
-            .guest_exit_evt
+            .guest_lifecycle
+            .shutdown
             .try_clone()
             .map_err(VmError::EventFdClone)?;
         #[cfg(feature = "guest_debug")]
@@ -3443,7 +3563,8 @@ impl RequestHandler for Vmm {
         }
 
         self.vm_receive_migration_protocol(listener, &mut receive_data_migration)
-            .inspect(|_| {
+            .map(|pending_event| {
+                *self.guest_lifecycle.pending.lock().unwrap() = pending_event;
                 // Serving and resume already happened in the protocol loop.
                 event!("vm", "migration-receive-finished");
             })
@@ -3606,6 +3727,7 @@ impl RequestHandler for Vmm {
             send_data_migration,
             initial_vm_state,
             seccomp_filters,
+            Arc::clone(&self.guest_lifecycle),
         ) {
             Ok(handle) => {
                 self.vm = VmOwnership::Migration {
@@ -3692,6 +3814,31 @@ pub(crate) mod tests {
         DeviceConfig, MemoryConfig, MemoryZoneConfig, PayloadConfig, PciDeviceCommonConfig,
         RngConfig, SerialConfig,
     };
+
+    #[test]
+    fn guest_lifecycle_keeps_shutdown_pending_after_consuming_eventfds() {
+        let events = GuestLifecycleEvents {
+            reset: EventFd::new(EFD_NONBLOCK).unwrap(),
+            shutdown: EventFd::new(EFD_NONBLOCK).unwrap(),
+            pending: Mutex::new(None),
+        };
+        events.reset.write(1).unwrap();
+        assert_eq!(events.collect().unwrap(), Some(GuestLifecycleEvent::Reset));
+
+        events.shutdown.write(1).unwrap();
+        assert_eq!(
+            events.collect().unwrap(),
+            Some(GuestLifecycleEvent::Shutdown)
+        );
+
+        events.reset.write(1).unwrap();
+        assert_eq!(
+            events.collect().unwrap(),
+            Some(GuestLifecycleEvent::Shutdown)
+        );
+        assert_eq!(events.take(), Some(GuestLifecycleEvent::Shutdown));
+        assert_eq!(events.collect().unwrap(), None);
+    }
 
     fn create_dummy_vmm() -> Vmm {
         Vmm::new(

@@ -333,7 +333,7 @@ pub enum Status {
 #[derive(Default, Copy, Clone, TryFromBytes, IntoBytes, Immutable)]
 pub struct Response {
     status: Status,
-    padding: [u8; 6],
+    response_headers: [u8; 6],
     length: u64, // Length of payload for command excluding the Response struct
 }
 
@@ -348,6 +348,20 @@ impl Response {
 
     pub fn ok() -> Self {
         Self::new(Status::Ok, 0)
+    }
+
+    // The Start response previously left these bytes zeroed and older
+    // senders ignore them.
+    const GUEST_LIFECYCLE_EVENTS: u8 = 1;
+
+    pub fn migration_started() -> Self {
+        let mut response = Self::ok();
+        response.response_headers[0] = Self::GUEST_LIFECYCLE_EVENTS;
+        response
+    }
+
+    pub fn supports_guest_lifecycle_events(&self) -> bool {
+        self.response_headers[0] & Self::GUEST_LIFECYCLE_EVENTS != 0
     }
 
     pub fn error() -> Self {
@@ -658,7 +672,18 @@ mod tests {
 
     use crate::protocol::{
         CURRENT_PROTOCOL_VERSION, Command, ConnectionRole, MemoryRange, MemoryRangeTable, Request,
+        Response,
     };
+
+    #[test]
+    fn guest_lifecycle_support_is_advertised_in_start_ack() {
+        let mut bytes = Vec::new();
+        Response::migration_started().write_to(&mut bytes).unwrap();
+        let response = Response::read_from(&mut Cursor::new(bytes)).unwrap();
+        assert!(response.supports_guest_lifecycle_events());
+        assert_eq!(response.length(), 0);
+        assert!(!Response::ok().supports_guest_lifecycle_events());
+    }
 
     #[test]
     fn test_memory_range_table_incorrect_length() {

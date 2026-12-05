@@ -26,9 +26,9 @@ use seccompiler::{BpfProgram, apply_filter};
 use vm_migration::MigratableError;
 use vmm_sys_util::eventfd::EventFd;
 
-use crate::Vmm;
 use crate::api::VmSendMigrationData;
 use crate::vm::{Vm, VmState};
+use crate::{GuestLifecycleEvents, Vmm};
 
 #[derive(thiserror::Error)]
 #[error("Migration worker could not be spawned: {spawn_error}")]
@@ -90,6 +90,7 @@ pub(crate) struct MigrationWorker {
     seccomp_filters: MigrationSeccompFilters,
     vm_moved_to_destination: bool,
     cancel_migration: Arc<AtomicBool>,
+    guest_lifecycle: Arc<GuestLifecycleEvents>,
 }
 
 impl MigrationWorker {
@@ -120,6 +121,7 @@ impl MigrationWorker {
                     &self.seccomp_filters,
                     &mut self.vm_moved_to_destination,
                     &self.cancel_migration,
+                    &self.guest_lifecycle,
                 )
             })
             .inspect(|_| {
@@ -156,6 +158,7 @@ impl MigrationWorker {
         config: VmSendMigrationData,
         initial_vm_state: VmState,
         seccomp_filters: MigrationSeccompFilters,
+        guest_lifecycle: Arc<GuestLifecycleEvents>,
     ) -> Result<MigrationWorkerHandle, MigrationWorkerSpawnError> {
         let cancel_migration = Arc::new(AtomicBool::new(false));
 
@@ -168,6 +171,7 @@ impl MigrationWorker {
             seccomp_filters,
             vm_moved_to_destination: false,
             cancel_migration: Arc::clone(&cancel_migration),
+            guest_lifecycle,
         };
 
         let inner_handle = match thread::Builder::new()
