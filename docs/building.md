@@ -66,9 +66,9 @@ $ cd cloud-hypervisor
 $ ./scripts/dev_cli.sh build --release
 ```
 
-With `dev_cli.sh`, one can also run the Cloud Hypervisor CI locally. This can be
-very convenient for debugging CI errors without having to fully rely on the
-Cloud Hypervisor CI infrastructure.
+With `dev_cli.sh`, you can also run the Cloud Hypervisor CI locally. The script
+fetches workloads and vendors Cargo dependencies before the test containers
+start. The test containers run in isolated network namespaces.
 
 For example, to run the Cloud Hypervisor unit tests:
 

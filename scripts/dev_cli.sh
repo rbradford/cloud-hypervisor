@@ -281,7 +281,7 @@ prepare_igvm_files() {
 setup_ci_tmp() {
     # Remove a filesystem left behind by an earlier run that was killed.
     teardown_ci_tmp
-    trap teardown_ci_tmp EXIT
+    trap 'teardown_ci_tmp; cleanup_test_vendor' EXIT
 
     local image="$CLH_CI_TMPFS_DIR/xfs.img"
     local loop_device
@@ -464,6 +464,41 @@ cmd_clean() {
         "${cargo_args[@]}"
 }
 
+cleanup_test_vendor() {
+    if [ -n "${CLH_TEST_VENDOR_DIR:-}" ]; then
+        rm -rf -- "$CLH_TEST_VENDOR_DIR"
+    fi
+    if [ -n "${CLH_TEST_BUILDIGVM_DIR:-}" ]; then
+        rm -rf -- "$CLH_TEST_BUILDIGVM_DIR"
+    fi
+}
+
+# Prepare the vendor tree with host Cargo when available. A setup container
+# provides the same toolchain as the test containers on hosts without Cargo.
+vendor_test_sources() {
+    local ctr_vendor_dir="$1"
+    local sync_args=() mount_args=()
+    if command -v cargo >/dev/null; then
+        if [ -n "${CLH_TEST_BUILDIGVM_DIR:-}" ]; then
+            sync_args+=(--sync "$CLH_TEST_BUILDIGVM_DIR/Cargo.toml")
+        fi
+        (cd "$CLH_ROOT_DIR" && cargo vendor --locked "${sync_args[@]}" "$CLH_TEST_VENDOR_DIR/vendor")
+    else
+        if [ -n "${CLH_TEST_BUILDIGVM_DIR:-}" ]; then
+            sync_args+=(--sync /buildigvm/Cargo.toml)
+            mount_args+=(--volume "$CLH_TEST_BUILDIGVM_DIR:/buildigvm:ro")
+        fi
+        run_container "$DOCKER_RUNTIME" run \
+            --name "$CLH_CTR_NAME" --rm \
+            --user "$(id -u):$(id -g)" \
+            --workdir "$CTR_CLH_ROOT_DIR" \
+            --net="$CTR_CLH_NET" \
+            --volume "$CLH_ROOT_DIR:$CTR_CLH_ROOT_DIR" \
+            "${mount_args[@]}" \
+            "$CTR_IMAGE" cargo vendor --locked "${sync_args[@]}" "$ctr_vendor_dir/vendor"
+    fi
+}
+
 cmd_tests() {
     unit=false
     integration=false
@@ -563,6 +598,37 @@ cmd_tests() {
             --workloads-dir "$CLH_INTEGRATION_WORKLOADS" || die "Failed to fetch workloads"
     fi
 
+    local ctr_vendor_config=""
+    local buildigvm_args=()
+    if [[ "$unit" = true ]] || ((${#workload_args[@]})); then
+        CLH_TEST_VENDOR_DIR=$(mktemp -d "$CLH_BUILD_DIR/test-vendor.XXXXXX") ||
+            die "Failed to create the Cargo vendor directory"
+        trap cleanup_test_vendor EXIT
+        local ctr_vendor_dir="$CTR_CLH_CARGO_BUILT_DIR/${CLH_TEST_VENDOR_DIR##*/}"
+        if [ "$integration_cvm" = true ] && [ "$exported_device" = /dev/kvm ]; then
+            CLH_TEST_BUILDIGVM_DIR=$(mktemp -d) || die "Failed to create the buildigvm directory"
+            "$CLH_SCRIPTS_DIR/fetch_buildigvm.sh" "$CLH_TEST_BUILDIGVM_DIR" ||
+                die "Failed to fetch buildigvm"
+            buildigvm_args=(
+                --volume "$CLH_TEST_BUILDIGVM_DIR:/buildigvm:ro"
+                --env CH_BUILDIGVM_SOURCE_DIR=/buildigvm
+            )
+        fi
+
+        say "Vendoring Cargo dependencies..."
+        vendor_test_sources "$ctr_vendor_dir" \
+            > "$CLH_TEST_VENDOR_DIR/config.toml" 2> "$CLH_TEST_VENDOR_DIR/vendor.log" ||
+            {
+                cat "$CLH_TEST_VENDOR_DIR/vendor.log" >&2
+                die "Failed to vendor Cargo dependencies"
+            }
+        # Cargo writes a host path. Use the path of the same tree inside the
+        # container while preserving source entries for git dependencies.
+        sed -i "s|^directory = .*|directory = \"$ctr_vendor_dir/vendor\"|" \
+            "$CLH_TEST_VENDOR_DIR/config.toml" || die "Failed to configure vendored Cargo sources"
+        ctr_vendor_config="$ctr_vendor_dir/config.toml"
+    fi
+
     target="$(uname -m)-unknown-linux-${libc}"
 
     rustflags="$RUSTFLAGS"
@@ -586,19 +652,21 @@ cmd_tests() {
         --env BUILD_TARGET="$target"
         --env RUSTFLAGS="$rustflags"
         --env TARGET_CC="$target_cc"
+        --env CH_CARGO_VENDOR_CONFIG="$ctr_vendor_config"
     )
 
     if [[ "$unit" = true ]]; then
         say "Running unit tests for $target..."
         run_container "$DOCKER_RUNTIME" run \
             "${common_args[@]}" \
+            --net=none \
             --device "$exported_device" \
             --device /dev/net/tun \
             --cap-add net_admin \
             "${common_env_args[@]}" \
             --env LLVM_PROFILE_FILE="$LLVM_PROFILE_FILE" \
             "$CTR_IMAGE" \
-            ./scripts/run_unit_tests.sh "$@" || fix_dir_perms $? || exit $?
+            ./scripts/setup_cargo_vendor.sh ./scripts/run_unit_tests.sh "$@" || fix_dir_perms $? || exit $?
     fi
 
     # Copy custom kernel/firmware into the workloads directory on the
@@ -641,7 +709,6 @@ cmd_tests() {
     common_args+=(
         --privileged
         --ipc=host
-        --net="$CTR_CLH_NET"
         "${tmp_args[@]}"
         --volume /dev:/dev
         --volume "$CLH_INTEGRATION_WORKLOADS:$CTR_CLH_INTEGRATION_WORKLOADS"
@@ -662,11 +729,12 @@ cmd_tests() {
         say "Running integration tests for $target..."
         run_container "$DOCKER_RUNTIME" run \
             "${common_args[@]}" \
+            --net=none \
             "${common_env_args[@]}" \
             --env PARALLEL_INTEGRATION_TESTS_NUM="${PARALLEL_INTEGRATION_TESTS_NUM:-}" \
             --env LLVM_PROFILE_FILE="$LLVM_PROFILE_FILE" \
             "$CTR_IMAGE" \
-            dbus-run-session ./scripts/run_integration_tests_"$(uname -m)".sh "$@" || fix_dir_perms $? || exit $?
+            ./scripts/setup_cargo_vendor.sh dbus-run-session ./scripts/run_integration_tests_"$(uname -m)".sh "$@" || fix_dir_perms $? || exit $?
     fi
 
     if [ "$integration_cvm" = true ]; then
@@ -674,38 +742,43 @@ cmd_tests() {
         say "Running CVM integration tests for $target..."
         run_container "$DOCKER_RUNTIME" run \
             "${common_args[@]}" \
+            --net=none \
             --volume "$DEST_IGVM_FILES_PATH:$CTR_IGVM_FILES_PATH" \
+            "${buildigvm_args[@]}" \
             "${common_env_args[@]}" \
             --env LLVM_PROFILE_FILE="$LLVM_PROFILE_FILE" \
             "$CTR_IMAGE" \
-            ./scripts/run_integration_tests_cvm.sh "$@" || fix_dir_perms $? || exit $?
+            ./scripts/setup_cargo_vendor.sh ./scripts/run_integration_tests_cvm.sh "$@" || fix_dir_perms $? || exit $?
     fi
 
     if [ "$integration_vfio" = true ]; then
         say "Running VFIO integration tests for $target..."
         run_container "$DOCKER_RUNTIME" run \
             "${common_args[@]}" \
+            --net=none \
             "${common_env_args[@]}" \
             "$CTR_IMAGE" \
-            ./scripts/run_integration_tests_vfio.sh "$@" || fix_dir_perms $? || exit $?
+            ./scripts/setup_cargo_vendor.sh ./scripts/run_integration_tests_vfio.sh "$@" || fix_dir_perms $? || exit $?
     fi
 
     if [ "$integration_windows" = true ]; then
         say "Running Windows integration tests for $target..."
         run_container "$DOCKER_RUNTIME" run \
             "${common_args[@]}" \
+            --net=none \
             "${common_env_args[@]}" \
             "$CTR_IMAGE" \
-            ./scripts/run_integration_tests_windows_"$(uname -m)".sh "$@" || fix_dir_perms $? || exit $?
+            ./scripts/setup_cargo_vendor.sh ./scripts/run_integration_tests_windows_"$(uname -m)".sh "$@" || fix_dir_perms $? || exit $?
     fi
 
     if [ "$integration_rate_limiter" = true ]; then
         say "Running 'rate limiter' integration tests for $target..."
         run_container "$DOCKER_RUNTIME" run \
             "${common_args[@]}" \
+            --net=none \
             "${common_env_args[@]}" \
             "$CTR_IMAGE" \
-            ./scripts/run_integration_tests_rate_limiter.sh "$@" || fix_dir_perms $? || exit $?
+            ./scripts/setup_cargo_vendor.sh ./scripts/run_integration_tests_rate_limiter.sh "$@" || fix_dir_perms $? || exit $?
     fi
 
     if [ "$metrics" = true ]; then
@@ -717,17 +790,19 @@ cmd_tests() {
         say "Generating performance metrics for $target..."
         run_container "$DOCKER_RUNTIME" run \
             "${common_args[@]}" \
+            --net=none \
             "${common_env_args[@]}" \
             --env RUST_BACKTRACE="${RUST_BACKTRACE}" \
             "${igvm_volume_args[@]}" \
             "$CTR_IMAGE" \
-            ./scripts/run_metrics.sh "$@" || fix_dir_perms $? || exit $?
+            ./scripts/setup_cargo_vendor.sh ./scripts/run_metrics.sh "$@" || fix_dir_perms $? || exit $?
     fi
 
     if [ "$coverage" = true ]; then
         say "Generating code coverage information for $target..."
         run_container "$DOCKER_RUNTIME" run \
             "${common_args[@]}" \
+            --net="$CTR_CLH_NET" \
             "${common_env_args[@]}" \
             "$CTR_IMAGE" \
             dbus-run-session ./scripts/run_coverage.sh "$@" || fix_dir_perms $? || exit $?

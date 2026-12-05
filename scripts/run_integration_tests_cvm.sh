@@ -16,11 +16,11 @@ if [ "$hypervisor" = "mshv" ]; then
     build_features="mshv,igvm,sev_snp"
 else # kvm
     build_features="kvm,igvm,sev_snp,fw_cfg"
-    BUILDIGVM_DIR="/tmp/buildigvm"
+    BUILDIGVM_DIR="${CH_BUILDIGVM_SOURCE_DIR:-/tmp/buildigvm}"
     BUILDIGVM_TARGET_DIR="$WORKLOADS_DIR/buildigvm/target"
-    BUILDIGVM_COMMIT="58264592c62ca8828de4874870de0fd2e8ae3dbf"
-    git clone https://gitlab.com/qemu-project/buildigvm.git "$BUILDIGVM_DIR" || exit 1
-    git -C "$BUILDIGVM_DIR" checkout "$BUILDIGVM_COMMIT" || exit 1
+    if [ -z "${CH_BUILDIGVM_SOURCE_DIR:-}" ]; then
+        "$(dirname "${BASH_SOURCE[0]}")/fetch_buildigvm.sh" "$BUILDIGVM_DIR" || exit 1
+    fi
     cargo build --release --locked --manifest-path="$BUILDIGVM_DIR/Cargo.toml" \
         --target-dir="$BUILDIGVM_TARGET_DIR" || exit 1
 
