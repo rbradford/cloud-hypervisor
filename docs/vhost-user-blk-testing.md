@@ -120,3 +120,22 @@ dd if=/dev/vdb of=/dev/null bs=2M iflag=direct
 dd of=/dev/vdb if=/dev/zero bs=2M oflag=direct count=256
 
 If you want to do fio test, please install fio binary into guest. The detailed info is not listed here.
+
+
+## Cloud Hypervisor as the socket server
+
+Set `vhost_mode=server` in the VM's vhost-user disk configuration.
+Cloud Hypervisor creates the socket and waits for the backend to connect.
+
+```sh
+--disk vhost_user=on,vhost_mode=server,socket=/tmp/vhost-blk.sock
+```
+
+Once the socket exists, start the reference backend in client mode:
+
+```sh
+vhost_user_block --block-backend path=disk.raw,socket=/tmp/vhost-blk.sock,client=on
+```
+
+The VM needs shared memory in either mode. The reference backend expects
+a raw disk image.
