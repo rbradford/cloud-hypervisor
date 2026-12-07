@@ -10,7 +10,7 @@ use std::ops::DerefMut;
 use std::sync::{Arc, Barrier, Mutex};
 use std::{array, result};
 
-use log::warn;
+use log::{info, warn};
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use vm_device::{BusDevice, BusDeviceSync};
@@ -20,7 +20,9 @@ use crate::PciBdf;
 use crate::configuration::{
     NUM_PCI_BARS, PciBridgeSubclass, PciClassCode, PciConfiguration, PciHeaderType,
 };
-use crate::device::{BarReprogrammingParams, DeviceRelocation, PciDevice};
+use crate::device::{
+    BarReprogrammingParams, DeviceRelocation, MoveBarStatus, PciDevice, UNASSIGNED_BAR_ADDRESS,
+};
 
 /// Denotes the PCI device ID of a bus' root bridge device.
 pub const PCI_ROOT_DEVICE_ID: u8 = 0;
@@ -304,10 +306,20 @@ impl PciBus {
         data: &[u8],
     ) -> Option<Arc<Barrier>> {
         let d = self.devices.get(&device_id)?;
-        let mut device = d.device.lock().unwrap();
+        let (freed, ret) = {
+            let mut device = d.device.lock().unwrap();
+            let (bar_reprogram, ret) = device.write_config_register(register, offset, data);
+            let freed = self.apply_bar_reprogramming(
+                device.deref_mut(),
+                &d.bar_bus_devices,
+                &bar_reprogram,
+            );
+            (freed, ret)
+        };
 
-        let (bar_reprogram, ret) = device.write_config_register(register, offset, data);
-        self.apply_bar_reprogramming(device.deref_mut(), &d.bar_bus_devices, &bar_reprogram);
+        if freed {
+            self.retry_pending_bars();
+        }
 
         ret
     }
@@ -317,21 +329,51 @@ impl PciBus {
         device: &mut dyn PciDevice,
         bar_bus_devices: &[Arc<dyn BusDeviceSync>; NUM_PCI_BARS],
         bars: &[BarReprogrammingParams],
-    ) {
+    ) -> bool {
+        let mut freed = false;
         for bar in bars {
             let bar_idx = bar
                 .bar_idx
                 .expect("bar_idx is set on detection and on restore");
-            if let Err(e) = self
+            match self
                 .device_reloc
                 .move_bar(bar, device, &bar_bus_devices[bar_idx])
             {
-                // Rollback the changes from detect_bar_reprogramming().
-                warn!(
-                    "Failed moving device BAR: {e}: 0x{:x}->0x{:x}(0x{:x}), keeping old BAR",
-                    bar.old_base, bar.new_base, bar.len
-                );
-                device.restore_bar_addr(bar);
+                Ok(MoveBarStatus::Moved) => {
+                    freed |= bar.old_base != UNASSIGNED_BAR_ADDRESS;
+                }
+                Ok(MoveBarStatus::Pending) => {
+                    info!(
+                        "Leaving BAR {bar_idx} move to {:#x} (len {:#x}) pending due to overlap",
+                        bar.new_base, bar.len
+                    );
+                    device.enqueue_bar_reprogramming(BarReprogrammingParams {
+                        old_base: UNASSIGNED_BAR_ADDRESS,
+                        ..*bar
+                    });
+                    freed |= bar.old_base != UNASSIGNED_BAR_ADDRESS;
+                }
+                Err(e) => {
+                    // Rollback the changes from detect_bar_reprogramming().
+                    warn!(
+                        "Failed moving device BAR: {e}: 0x{:x}->0x{:x}(0x{:x}), keeping old BAR",
+                        bar.old_base, bar.new_base, bar.len
+                    );
+                    device.restore_bar_addr(bar);
+                }
+            }
+        }
+        freed
+    }
+
+    /// Retry pending BAR moves on devices attached to this bus after a range
+    /// has been freed.
+    pub fn retry_pending_bars(&self) {
+        for d in self.devices.values() {
+            let mut device = d.device.lock().unwrap();
+            let pending = device.drain_pending_bar_reprogram();
+            if !pending.is_empty() {
+                self.apply_bar_reprogramming(device.deref_mut(), &d.bar_bus_devices, &pending);
             }
         }
     }
@@ -615,7 +657,9 @@ mod tests {
     use std::{assert_matches, io};
 
     use super::*;
-    use crate::device::MoveBarStatus;
+    use crate::configuration::{
+        PciBarConfiguration, PciBarPrefetchable, PciBarRegionType, PciMassStorageSubclass,
+    };
 
     #[derive(Debug)]
     /// Helper struct that mocks the implementation of DeviceRelocation
@@ -772,5 +816,314 @@ mod tests {
         }
         let result = bus.allocate_device_id(None);
         assert_matches!(result, Err(PciRootError::NoPciDeviceSlotAvailable));
+    }
+
+    struct TestBarDevice {
+        bdf: PciBdf,
+        configuration: PciConfiguration,
+        tag: u8,
+    }
+
+    impl TestBarDevice {
+        fn new(device_id: u8, region_type: PciBarRegionType, addr: u64, size: u64) -> Self {
+            let mut configuration = PciConfiguration::new(
+                0x1af4,
+                0x1042,
+                0,
+                PciClassCode::MassStorage,
+                &PciMassStorageSubclass::MassStorage,
+                None,
+                PciHeaderType::Device,
+                0,
+                0,
+                None,
+                None,
+            );
+            let bar = PciBarConfiguration::default()
+                .set_index(0)
+                .set_address(addr)
+                .set_size(size)
+                .set_region_type(region_type)
+                .set_prefetchable(PciBarPrefetchable::NotPrefetchable);
+            configuration.add_pci_bar(&bar).unwrap();
+            // Enable memory space decoding, matching firmware handoff.
+            configuration.write_word(4, 0x0002);
+
+            Self {
+                bdf: PciBdf::new(0, 0, device_id, 0),
+                configuration,
+                tag: device_id,
+            }
+        }
+    }
+
+    impl PciDevice for TestBarDevice {
+        fn write_config_register(
+            &mut self,
+            reg_idx: usize,
+            offset: u64,
+            data: &[u8],
+        ) -> (Vec<BarReprogrammingParams>, Option<Arc<Barrier>>) {
+            (
+                self.configuration
+                    .write_config_register(reg_idx, offset, data),
+                None,
+            )
+        }
+
+        fn read_config_register(&mut self, reg_idx: usize) -> u32 {
+            self.configuration.read_config_register(reg_idx)
+        }
+
+        fn read_bar(&mut self, _bar_idx: usize, _offset: u64, data: &mut [u8]) {
+            data.fill(self.tag);
+        }
+
+        fn restore_bar_addr(&mut self, params: &BarReprogrammingParams) {
+            self.configuration.restore_bar_addr(params);
+        }
+
+        fn enqueue_bar_reprogramming(&mut self, params: BarReprogrammingParams) {
+            self.configuration.enqueue_bar_reprogramming(params);
+        }
+
+        fn drain_pending_bar_reprogram(&mut self) -> Vec<BarReprogrammingParams> {
+            self.configuration.drain_pending_bar_reprogram()
+        }
+
+        fn as_any_mut(&mut self) -> &mut dyn Any {
+            self
+        }
+
+        fn id(&self) -> Option<String> {
+            None
+        }
+
+        fn bdf(&self) -> PciBdf {
+            self.bdf
+        }
+    }
+
+    struct BusDeviceRelocation {
+        mmio_bus: Arc<vm_device::Bus>,
+    }
+
+    impl DeviceRelocation for BusDeviceRelocation {
+        fn move_bar(
+            &self,
+            params: &BarReprogrammingParams,
+            _pci_dev: &mut dyn PciDevice,
+            bar_bus_device: &Arc<dyn BusDeviceSync>,
+        ) -> Result<MoveBarStatus, io::Error> {
+            let res = match (params.old_base, params.new_base) {
+                (UNASSIGNED_BAR_ADDRESS, UNASSIGNED_BAR_ADDRESS) => Ok(()),
+                (UNASSIGNED_BAR_ADDRESS, new) => {
+                    self.mmio_bus
+                        .insert(Arc::clone(bar_bus_device), new, params.len)
+                }
+                (old, UNASSIGNED_BAR_ADDRESS) => self.mmio_bus.remove(old, params.len),
+                (old, new) => self.mmio_bus.update_range(old, params.len, new, params.len),
+            };
+            match res {
+                Ok(()) => Ok(MoveBarStatus::Moved),
+                Err(vm_device::BusError::Overlap { .. }) => {
+                    if params.old_base != UNASSIGNED_BAR_ADDRESS {
+                        self.mmio_bus.remove(params.old_base, params.len)?;
+                    }
+                    Ok(MoveBarStatus::Pending)
+                }
+                Err(e) => Err(e.into()),
+            }
+        }
+    }
+
+    #[test]
+    fn overlapping_bar_swap_resolves_when_occupant_moves() {
+        let mmio_bus = Arc::new(vm_device::Bus::new());
+        let reloc = Arc::new(BusDeviceRelocation {
+            mmio_bus: Arc::clone(&mmio_bus),
+        });
+        let mut bus = PciBus::new(None, reloc);
+
+        let dev1: Arc<Mutex<dyn PciDevice>> = Arc::new(Mutex::new(TestBarDevice::new(
+            1,
+            PciBarRegionType::Memory32BitRegion,
+            0x1008_0000,
+            0x8_0000,
+        )));
+        let dev2: Arc<Mutex<dyn PciDevice>> = Arc::new(Mutex::new(TestBarDevice::new(
+            2,
+            PciBarRegionType::Memory32BitRegion,
+            0x1000_0000,
+            0x8_0000,
+        )));
+        let bars1 = bus.add_device(1, Arc::clone(&dev1)).unwrap();
+        let bars2 = bus.add_device(2, Arc::clone(&dev2)).unwrap();
+        mmio_bus
+            .insert(Arc::clone(&bars1[0]), 0x1008_0000, 0x8_0000)
+            .unwrap();
+        mmio_bus
+            .insert(Arc::clone(&bars2[0]), 0x1000_0000, 0x8_0000)
+            .unwrap();
+
+        let read_tag = |addr| {
+            let mut buf = [0u8; 1];
+            mmio_bus.read(addr, &mut buf).ok().map(|()| buf[0])
+        };
+
+        // Move dev1 onto dev2's range: dev1 unmaps 0x1008_0000 and stays pending.
+        bus.write_config_register(1, 4, 0, &0x1000_0000u32.to_le_bytes());
+        assert_eq!(dev1.lock().unwrap().read_config_register(4), 0x1000_0000);
+        assert_eq!(read_tag(0x1008_0000), None);
+        assert_eq!(read_tag(0x1000_0000), Some(2));
+
+        // Move dev2 into 0x1008_0000: frees 0x1000_0000 and maps pending dev1.
+        bus.write_config_register(2, 4, 0, &0x1008_0000u32.to_le_bytes());
+        assert_eq!(dev2.lock().unwrap().read_config_register(4), 0x1008_0000);
+        assert_eq!(read_tag(0x1000_0000), Some(1));
+        assert_eq!(read_tag(0x1008_0000), Some(2));
+    }
+
+    #[test]
+    fn overlapping_64bit_bar_cycle_and_pending_retarget() {
+        let mmio_bus = Arc::new(vm_device::Bus::new());
+        let reloc = Arc::new(BusDeviceRelocation {
+            mmio_bus: Arc::clone(&mmio_bus),
+        });
+        let mut bus = PciBus::new(None, reloc);
+
+        let addrs = [0x4_e000_0000u64, 0x4_e008_0000, 0x4_e010_0000];
+        let mut devs = Vec::new();
+        for (i, &addr) in addrs.iter().enumerate() {
+            let id = (i + 1) as u8;
+            let dev: Arc<Mutex<dyn PciDevice>> = Arc::new(Mutex::new(TestBarDevice::new(
+                id,
+                PciBarRegionType::Memory64BitRegion,
+                addr,
+                0x8_0000,
+            )));
+            let bars = bus.add_device(id, Arc::clone(&dev)).unwrap();
+            mmio_bus
+                .insert(Arc::clone(&bars[0]), addr, 0x8_0000)
+                .unwrap();
+            devs.push(dev);
+        }
+
+        let write_bar64 = |id: u8, addr: u64| {
+            // Linux disables memory decoding around a 64-bit BAR update.
+            bus.write_config_register(id, 1, 0, &0x0000u16.to_le_bytes());
+            bus.write_config_register(id, 4, 0, &(addr as u32).to_le_bytes());
+            bus.write_config_register(id, 5, 0, &((addr >> 32) as u32).to_le_bytes());
+            bus.write_config_register(id, 1, 0, &0x0002u16.to_le_bytes());
+        };
+        let read_tag = |addr| {
+            let mut buf = [0u8; 1];
+            mmio_bus.read(addr, &mut buf).ok().map(|()| buf[0])
+        };
+
+        // 3-way rotation: dev1 -> dev2's, dev2 -> dev3's, dev3 -> dev1's.
+        write_bar64(1, addrs[1]);
+        assert_eq!(read_tag(addrs[0]), None);
+        assert_eq!(read_tag(addrs[1]), Some(2));
+
+        write_bar64(2, addrs[2]);
+        // Freeing addrs[1] immediately maps pending dev1.
+        assert_eq!(read_tag(addrs[1]), Some(1));
+        assert_eq!(read_tag(addrs[2]), Some(3));
+
+        write_bar64(3, addrs[0]);
+        assert_eq!(read_tag(addrs[0]), Some(3));
+        assert_eq!(read_tag(addrs[1]), Some(1));
+        assert_eq!(read_tag(addrs[2]), Some(2));
+
+        // Retarget a pending BAR before the occupant moves: occupant stays intact.
+        write_bar64(1, addrs[2]);
+        assert_eq!(read_tag(addrs[1]), None);
+        assert_eq!(read_tag(addrs[2]), Some(2));
+        write_bar64(1, 0x4_e020_0000);
+        assert_eq!(read_tag(addrs[2]), Some(2));
+        assert_eq!(read_tag(0x4_e020_0000), Some(1));
+
+        // Removing a blocking device frees its range for a pending BAR.
+        write_bar64(1, addrs[2]);
+        assert_eq!(read_tag(addrs[2]), Some(2));
+        mmio_bus.remove(addrs[2], 0x8_0000).unwrap();
+        bus.remove_by_device(&devs[1]).unwrap();
+        bus.retry_pending_bars();
+        assert_eq!(read_tag(addrs[2]), Some(1));
+    }
+
+    #[test]
+    fn disabled_decoding_frees_range_for_reassigned_and_pending_bars() {
+        let mmio_bus = Arc::new(vm_device::Bus::new());
+        let reloc = Arc::new(BusDeviceRelocation {
+            mmio_bus: Arc::clone(&mmio_bus),
+        });
+        let mut bus = PciBus::new(None, reloc);
+
+        let dev1: Arc<Mutex<dyn PciDevice>> = Arc::new(Mutex::new(TestBarDevice::new(
+            1,
+            PciBarRegionType::Memory32BitRegion,
+            0x1008_0000,
+            0x8_0000,
+        )));
+        let dev2: Arc<Mutex<dyn PciDevice>> = Arc::new(Mutex::new(TestBarDevice::new(
+            2,
+            PciBarRegionType::Memory32BitRegion,
+            0x1000_0000,
+            0x8_0000,
+        )));
+        let bars1 = bus.add_device(1, Arc::clone(&dev1)).unwrap();
+        let bars2 = bus.add_device(2, Arc::clone(&dev2)).unwrap();
+        mmio_bus
+            .insert(Arc::clone(&bars1[0]), 0x1008_0000, 0x8_0000)
+            .unwrap();
+        mmio_bus
+            .insert(Arc::clone(&bars2[0]), 0x1000_0000, 0x8_0000)
+            .unwrap();
+
+        let read_tag = |addr| {
+            let mut buf = [0u8; 1];
+            mmio_bus.read(addr, &mut buf).ok().map(|()| buf[0])
+        };
+
+        // Firmware disables memory decoding on both unbound devices.
+        bus.write_config_register(1, 1, 0, &0x0000u16.to_le_bytes());
+        bus.write_config_register(2, 1, 0, &0x0000u16.to_le_bytes());
+        assert_eq!(read_tag(0x1008_0000), None);
+        assert_eq!(read_tag(0x1000_0000), None);
+
+        // Guest reassigns both BARs while decoding is disabled, then probes
+        // dev1 before dev2: dev1 must claim 0x1000_0000 immediately.
+        bus.write_config_register(1, 4, 0, &0x1000_0000u32.to_le_bytes());
+        bus.write_config_register(2, 4, 0, &0x1008_0000u32.to_le_bytes());
+        bus.write_config_register(1, 1, 0, &0x0002u16.to_le_bytes());
+        assert_eq!(read_tag(0x1000_0000), Some(1));
+        assert_eq!(read_tag(0x1008_0000), None);
+
+        // Enabling dev2 maps it at 0x1008_0000.
+        bus.write_config_register(2, 1, 0, &0x0002u16.to_le_bytes());
+        assert_eq!(read_tag(0x1008_0000), Some(2));
+
+        // Leaving dev2 disabled with its BAR untouched still lets dev1 claim
+        // that range.
+        bus.write_config_register(2, 1, 0, &0x0000u16.to_le_bytes());
+        assert_eq!(read_tag(0x1008_0000), None);
+        bus.write_config_register(1, 4, 0, &0x1008_0000u32.to_le_bytes());
+        assert_eq!(read_tag(0x1008_0000), Some(1));
+
+        // Enabling dev2 onto dev1's active range leaves dev2 pending. Disabling
+        // dev1 frees the range and immediately maps dev2.
+        bus.write_config_register(2, 1, 0, &0x0002u16.to_le_bytes());
+        assert_eq!(read_tag(0x1008_0000), Some(1));
+        bus.write_config_register(1, 1, 0, &0x0000u16.to_le_bytes());
+        assert_eq!(read_tag(0x1008_0000), Some(2));
+
+        // Re-enabling dev1 leaves it pending on dev2's range. Clearing decoding
+        // on the already pending dev1 is a clean no-op.
+        bus.write_config_register(1, 1, 0, &0x0002u16.to_le_bytes());
+        assert_eq!(read_tag(0x1008_0000), Some(2));
+        bus.write_config_register(1, 1, 0, &0x0000u16.to_le_bytes());
+        assert_eq!(read_tag(0x1008_0000), Some(2));
     }
 }
