@@ -88,6 +88,13 @@ pub trait PciDevice: Send {
     /// This rolls back the address update made by detect_bar_reprogramming()
     /// so that the config register stays consistent with the MMIO bus mapping.
     fn restore_bar_addr(&mut self, _params: &BarReprogrammingParams) {}
+    /// Queue a BAR move to be retried once decoding is enabled and the target
+    /// range is free.
+    fn enqueue_bar_reprogramming(&mut self, _params: BarReprogrammingParams) {}
+    /// Return pending BAR moves whose address space decoding is enabled.
+    fn drain_pending_bar_reprogram(&mut self) -> Vec<BarReprogrammingParams> {
+        Vec::new()
+    }
     /// Provides a mutable reference to the Any trait. This is useful to let
     /// the caller have access to the underlying type behind the trait.
     fn as_any_mut(&mut self) -> &mut dyn Any;

@@ -3117,6 +3117,14 @@ impl PciDevice for VfioPciDevice {
         self.common.configuration.restore_bar_addr(params);
     }
 
+    fn enqueue_bar_reprogramming(&mut self, params: BarReprogrammingParams) {
+        self.common.configuration.enqueue_bar_reprogramming(params);
+    }
+
+    fn drain_pending_bar_reprogram(&mut self) -> Vec<BarReprogrammingParams> {
+        self.common.configuration.drain_pending_bar_reprogram()
+    }
+
     fn as_any_mut(&mut self) -> &mut dyn Any {
         self
     }

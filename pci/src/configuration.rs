@@ -768,14 +768,14 @@ impl PciConfiguration {
         self
     }
 
-    fn enqueue_bar_reprogramming(&mut self, param: BarReprogrammingParams) {
+    pub fn enqueue_bar_reprogramming(&mut self, param: BarReprogrammingParams) {
         if let Some(idx) = self
             .pending_bar_reprogram
             .iter()
             .position(|pending| pending.bar_idx == param.bar_idx)
         {
-            // The mapping is still at the first old_base while decoding is
-            // disabled. Only the most recent destination needs to be applied.
+            // The mapping is still at the first old_base while pending.
+            // Only the most recent destination needs to be applied.
             self.pending_bar_reprogram[idx].new_base = param.new_base;
             if self.pending_bar_reprogram[idx].old_base == param.new_base {
                 self.pending_bar_reprogram.remove(idx);
@@ -1245,7 +1245,7 @@ impl PciConfiguration {
     }
 
     // Return the pending BAR moves whose address space decoding is enabled
-    pub(crate) fn drain_pending_bar_reprogram(&mut self) -> Vec<BarReprogrammingParams> {
+    pub fn drain_pending_bar_reprogram(&mut self) -> Vec<BarReprogrammingParams> {
         if self.pending_bar_reprogram.is_empty() {
             return Vec::new();
         }
