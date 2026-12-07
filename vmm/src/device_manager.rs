@@ -127,7 +127,7 @@ use vm_device::dma_mapping::{ExternalDmaMapping, ExternalDmaMappingError};
 use vm_device::interrupt::{
     InterruptIndex, InterruptManager, InterruptRemapping, LegacyIrqGroupConfig, MsiIrqGroupConfig,
 };
-use vm_device::{Bus, BusDevice, BusDeviceSync, PciBarType, Resource};
+use vm_device::{Bus, BusDevice, BusDeviceSync, BusError, PciBarType, Resource};
 #[cfg(target_arch = "x86_64")]
 use vm_memory::GuestMemoryBackend;
 use vm_memory::guest_memory::FileOffset;
@@ -737,7 +737,7 @@ impl PciBarManager {
                 bar.addr(),
                 bar.size(),
             )
-            .map_err(DeviceManagerError::MapPciBar)?;
+            .map_err(|e| DeviceManagerError::MapPciBar(e.into()))?;
             if let Err(e) =
                 self.update_device(device, bar.idx(), UNASSIGNED_BAR_ADDRESS, bar.addr())
             {
@@ -838,18 +838,13 @@ impl PciBarManager {
         old_base: u64,
         new_base: u64,
         len: u64,
-    ) -> result::Result<(), io::Error> {
+    ) -> result::Result<(), BusError> {
         match (old_base, new_base) {
             (UNASSIGNED_BAR_ADDRESS, UNASSIGNED_BAR_ADDRESS) => Ok(()),
             (UNASSIGNED_BAR_ADDRESS, _) => bus.insert(Arc::clone(bar_bus_device), new_base, len),
             (_, UNASSIGNED_BAR_ADDRESS) => bus.remove(old_base, len),
             _ => bus.update_range(old_base, len, new_base, len),
         }
-        .map_err(|e| {
-            io::Error::other(format!(
-                "Cannot move BAR address range from {old_base:#x} to {new_base:#x}: {e}"
-            ))
-        })
     }
 
     fn update_device(
@@ -922,12 +917,38 @@ impl DeviceRelocation for PciBarManager {
             &self.mmio_bus
         };
 
-        self.update_bus_range(bus, bar_bus_device, old_base, new_base, len)?;
+        let (mapped_base, status) =
+            match self.update_bus_range(bus, bar_bus_device, old_base, new_base, len) {
+                Ok(()) => (new_base, MoveBarStatus::Moved),
+                Err(BusError::Overlap { .. }) => {
+                    if old_base == UNASSIGNED_BAR_ADDRESS {
+                        return Ok(MoveBarStatus::Pending);
+                    }
+                    self.update_bus_range(
+                        bus,
+                        bar_bus_device,
+                        old_base,
+                        UNASSIGNED_BAR_ADDRESS,
+                        len,
+                    )
+                    .map_err(|e| {
+                        io::Error::other(format!(
+                            "Cannot unmap BAR address range {old_base:#x}: {e}"
+                        ))
+                    })?;
+                    (UNASSIGNED_BAR_ADDRESS, MoveBarStatus::Pending)
+                }
+                Err(e) => {
+                    return Err(io::Error::other(format!(
+                        "Cannot move BAR address range from {old_base:#x} to {new_base:#x}: {e}"
+                    )));
+                }
+            };
 
-        self.update_device(pci_dev, bar_idx, old_base, new_base)
+        self.update_device(pci_dev, bar_idx, old_base, mapped_base)
             .inspect_err(|_| {
                 if let Err(restore_err) =
-                    self.update_bus_range(bus, bar_bus_device, new_base, old_base, len)
+                    self.update_bus_range(bus, bar_bus_device, mapped_base, old_base, len)
                 {
                     error!(
                         "Failed restoring BAR address range: {}",
@@ -936,9 +957,9 @@ impl DeviceRelocation for PciBarManager {
                 }
             })?;
 
-        self.update_device_tree(pci_dev, bar_idx, new_base)?;
+        self.update_device_tree(pci_dev, bar_idx, mapped_base)?;
 
-        Ok(MoveBarStatus::Moved)
+        Ok(status)
     }
 }
 
@@ -5693,6 +5714,11 @@ impl DeviceManager {
                     &bar_bus_devices,
                     &pci_bar_resources,
                 )?;
+                self.pci_segments[pci_segment_id as usize]
+                    .pci_bus
+                    .lock()
+                    .unwrap()
+                    .retry_pending_bars();
             }
 
             // Shutdown and remove the underlying virtio-device if present
@@ -6815,6 +6841,126 @@ mod tests {
         assert!(!mapped(0x1000_2000));
         move_bar(0x1000_0000, UNASSIGNED_BAR_ADDRESS).unwrap_err();
         assert!(mapped(0x1000_0000));
+
+        // Overlap unmap failure also restores the old range.
+        let other_bus_device: Arc<dyn BusDeviceSync> = Arc::new(DummyBusDevice);
+        bus.insert(Arc::clone(&other_bus_device), 0x1000_2000, 0x1000)
+            .unwrap();
+        move_bar(0x1000_0000, 0x1000_2000).unwrap_err();
+        assert!(mapped(0x1000_0000));
+        assert!(mapped(0x1000_2000));
+
+        // An unassigned BAR overlapping another range returns Pending without
+        // invoking move_bar() on the device.
+        assert_eq!(
+            move_bar(UNASSIGNED_BAR_ADDRESS, 0x1000_2000).unwrap(),
+            MoveBarStatus::Pending
+        );
+    }
+
+    #[test]
+    fn move_bar_unmaps_old_range_and_returns_pending_on_overlap() {
+        use std::any::Any;
+        use std::sync::Barrier;
+
+        struct DummyBusDevice;
+        impl BusDeviceSync for DummyBusDevice {}
+
+        struct RecordingPciDevice {
+            moves: Vec<(usize, u64)>,
+        }
+        impl PciDevice for RecordingPciDevice {
+            fn write_config_register(
+                &mut self,
+                _reg_idx: usize,
+                _offset: u64,
+                _data: &[u8],
+            ) -> (Vec<BarReprogrammingParams>, Option<Arc<Barrier>>) {
+                (Vec::new(), None)
+            }
+
+            fn read_config_register(&mut self, _reg_idx: usize) -> u32 {
+                0
+            }
+
+            fn move_bar(&mut self, bar_idx: usize, new_base: u64) -> result::Result<(), io::Error> {
+                self.moves.push((bar_idx, new_base));
+                Ok(())
+            }
+
+            fn as_any_mut(&mut self) -> &mut dyn Any {
+                self
+            }
+
+            fn id(&self) -> Option<String> {
+                Some("dev0".to_string())
+            }
+
+            fn bdf(&self) -> PciBdf {
+                PciBdf::new(0, 0, 1, 0)
+            }
+        }
+
+        let mut device_tree = DeviceTree::new();
+        let mut node = DeviceNode::new("dev0".to_string(), None);
+        node.resources.push(Resource::PciBar {
+            index: 0,
+            base: 0x1008_0000,
+            size: 0x8_0000,
+            type_: PciBarType::Mmio32,
+            prefetchable: false,
+        });
+        device_tree.insert("dev0".to_string(), node);
+
+        let pci_bar_manager = PciBarManager {
+            io_bus: Arc::new(Bus::new()),
+            mmio_bus: Arc::new(Bus::new()),
+            vm: hypervisor::new()
+                .unwrap()
+                .create_vm(hypervisor::HypervisorVmConfig::default())
+                .unwrap(),
+            device_tree: Arc::new(Mutex::new(device_tree)),
+        };
+        let mut device = RecordingPciDevice { moves: Vec::new() };
+        let bar_bus_device: Arc<dyn BusDeviceSync> = Arc::new(DummyBusDevice);
+        let occupant: Arc<dyn BusDeviceSync> = Arc::new(DummyBusDevice);
+        let bus = &pci_bar_manager.mmio_bus;
+        let mapped = |address| bus.read(address, &mut [0]).is_ok();
+
+        bus.insert(Arc::clone(&bar_bus_device), 0x1008_0000, 0x8_0000)
+            .unwrap();
+        bus.insert(Arc::clone(&occupant), 0x1000_0000, 0x8_0000)
+            .unwrap();
+
+        let params = BarReprogrammingParams {
+            bar_idx: Some(0),
+            old_base: 0x1008_0000,
+            new_base: 0x1000_0000,
+            len: 0x8_0000,
+            region_type: PciBarRegionType::Memory32BitRegion,
+        };
+        assert_eq!(
+            pci_bar_manager
+                .move_bar(&params, &mut device, &bar_bus_device)
+                .unwrap(),
+            MoveBarStatus::Pending
+        );
+        assert!(!mapped(0x1008_0000));
+        assert!(mapped(0x1000_0000));
+        assert_eq!(device.moves, vec![(0, UNASSIGNED_BAR_ADDRESS)]);
+        assert!(matches!(
+            pci_bar_manager
+                .device_tree
+                .lock()
+                .unwrap()
+                .get("dev0")
+                .unwrap()
+                .resources[0],
+            Resource::PciBar {
+                base: UNASSIGNED_BAR_ADDRESS,
+                ..
+            }
+        ));
     }
 
     #[test]
