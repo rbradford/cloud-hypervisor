@@ -632,8 +632,8 @@ mod tests {
             _params: &pci::BarReprogrammingParams,
             _pci_dev: &mut dyn pci::PciDevice,
             _bar_bus_device: &Arc<dyn BusDeviceSync>,
-        ) -> Result<(), io::Error> {
-            Ok(())
+        ) -> Result<pci::MoveBarStatus, io::Error> {
+            Ok(pci::MoveBarStatus::Moved)
         }
     }
 

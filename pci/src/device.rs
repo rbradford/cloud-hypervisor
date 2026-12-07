@@ -114,6 +114,16 @@ pub trait PciDevice: Send {
 /// Base address value indicating an unassigned PCI BAR.
 pub const UNASSIGNED_BAR_ADDRESS: u64 = 0;
 
+/// Result of attempting to move a PCI BAR in guest address space.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum MoveBarStatus {
+    /// The BAR is mapped at the requested address.
+    Moved,
+    /// The target range overlapped another mapping. Any previous mapping has
+    /// been removed and the move should be retried once the range clears.
+    Pending,
+}
+
 pub trait DeviceRelocation: Send + Sync {
     /// [`UNASSIGNED_BAR_ADDRESS`] for `old_base` or `new_base` in `params`
     /// denotes an unassigned BAR.
@@ -122,7 +132,7 @@ pub trait DeviceRelocation: Send + Sync {
         params: &BarReprogrammingParams,
         pci_dev: &mut dyn PciDevice,
         bar_bus_device: &Arc<dyn BusDeviceSync>,
-    ) -> result::Result<(), io::Error>;
+    ) -> result::Result<MoveBarStatus, io::Error>;
 }
 
 /// A host-mapped memory region backing all or part of a PCI BAR.

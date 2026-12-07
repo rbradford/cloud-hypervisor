@@ -98,8 +98,8 @@ use libc::{
 use log::{debug, error, info, warn};
 use net_util::MacAddr;
 use pci::{
-    BarReprogrammingParams, DeviceRelocation, NUM_PCI_BARS, PasidCap, PciBarConfiguration,
-    PciBarRegion, PciBarRegionType, PciBdf, PciDevice, PciExpressCapability,
+    BarReprogrammingParams, DeviceRelocation, MoveBarStatus, NUM_PCI_BARS, PasidCap,
+    PciBarConfiguration, PciBarRegion, PciBarRegionType, PciBdf, PciDevice, PciExpressCapability,
     UNASSIGNED_BAR_ADDRESS, VfioBar, VfioDmaMapping, VfioPciDevice, VfioUserDmaMapping,
     VfioUserPciDevice, VfioUserPciDeviceError,
 };
@@ -905,7 +905,7 @@ impl DeviceRelocation for PciBarManager {
         params: &BarReprogrammingParams,
         pci_dev: &mut dyn PciDevice,
         bar_bus_device: &Arc<dyn BusDeviceSync>,
-    ) -> result::Result<(), io::Error> {
+    ) -> result::Result<MoveBarStatus, io::Error> {
         let bar_idx = params
             .bar_idx
             .expect("bar_idx is set on detection and on restore");
@@ -936,7 +936,9 @@ impl DeviceRelocation for PciBarManager {
                 }
             })?;
 
-        self.update_device_tree(pci_dev, bar_idx, new_base)
+        self.update_device_tree(pci_dev, bar_idx, new_base)?;
+
+        Ok(MoveBarStatus::Moved)
     }
 }
 

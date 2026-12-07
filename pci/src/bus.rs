@@ -615,6 +615,7 @@ mod tests {
     use std::{assert_matches, io};
 
     use super::*;
+    use crate::device::MoveBarStatus;
 
     #[derive(Debug)]
     /// Helper struct that mocks the implementation of DeviceRelocation
@@ -626,8 +627,8 @@ mod tests {
             _params: &BarReprogrammingParams,
             _pci_dev: &mut dyn PciDevice,
             _bar_bus_device: &Arc<dyn BusDeviceSync>,
-        ) -> Result<(), io::Error> {
-            Ok(())
+        ) -> Result<MoveBarStatus, io::Error> {
+            Ok(MoveBarStatus::Moved)
         }
     }
 
