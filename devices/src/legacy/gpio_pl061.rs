@@ -229,16 +229,27 @@ impl Gpio {
     }
 
     pub fn trigger_key(&mut self, key: u32) -> Result<()> {
-        let mask = 1u32 << key;
-        if (!self.dir & mask) > 0 {
-            // emulate key event
-            // By default, Input Pin is configured to detect both rising and falling edges.
-            // So reverse the input pin data to generate a pulse.
-            self.data |= !(self.data & mask) & mask;
-            return self.update();
+        if key < N_GPIOS {
+            let mask = 1u32 << key;
+            if (!self.dir & mask) != 0 {
+                self.data |= mask;
+                return self.update();
+            }
         }
 
         Err(Error::GpioTriggerKeyFailure(key))
+    }
+
+    pub fn release_key(&mut self, key: u32) -> Result<()> {
+        if key < N_GPIOS {
+            let mask = 1u32 << key;
+            if (!self.dir & mask) != 0 && (self.data & mask) != 0 {
+                self.data &= !mask;
+                return self.update();
+            }
+        }
+
+        Ok(())
     }
 }
 
@@ -415,10 +426,8 @@ mod tests {
         let v = read_le_u32(&data);
         assert_eq!(v, 7);
 
-        let mask = 0x00000002_u32;
-        // emulate an rising pulse in pin 1.
-        gpio.data |= !(gpio.data & mask) & mask;
-        gpio.pl061_internal_update();
+        // emulate a rising pulse on pin 1.
+        gpio.trigger_key(1).unwrap();
         // The interrupt line on pin 1 should be on.
         // Read the GPIOMIS register.
         gpio.read(LEGACY_GPIO_MAPPED_IO_START, GPIOMIS, &mut data);
@@ -463,5 +472,39 @@ mod tests {
 
         gpio.write(LEGACY_GPIO_MAPPED_IO_START, GPIOIE, &data);
         assert_eq!(intr_evt.read().unwrap(), 1);
+    }
+
+    #[test]
+    fn test_gpio_repeated_key_press_and_release() {
+        let intr_evt = EventFd::new(libc::EFD_NONBLOCK).unwrap();
+        let mut gpio = Gpio::new(
+            String::from(GPIO_NAME),
+            Arc::new(TestInterrupt::new(intr_evt.try_clone().unwrap())),
+            None,
+        );
+        let mask = 1u32 << 3;
+        let mut data = [0; 4];
+
+        write_le_u32(&mut data, mask);
+        gpio.write(LEGACY_GPIO_MAPPED_IO_START, GPIOIBE, &data);
+        gpio.write(LEGACY_GPIO_MAPPED_IO_START, GPIOIE, &data);
+
+        for _ in 0..2 {
+            gpio.trigger_key(3).unwrap();
+            gpio.read(LEGACY_GPIO_MAPPED_IO_START, GPIOMIS, &mut data);
+            assert_eq!(read_le_u32(&data), mask);
+            assert_eq!(intr_evt.read().unwrap(), 1);
+
+            write_le_u32(&mut data, mask);
+            gpio.write(LEGACY_GPIO_MAPPED_IO_START, GPIOIC, &data);
+
+            gpio.release_key(3).unwrap();
+            gpio.read(LEGACY_GPIO_MAPPED_IO_START, GPIOMIS, &mut data);
+            assert_eq!(read_le_u32(&data), mask);
+            assert_eq!(intr_evt.read().unwrap(), 1);
+
+            write_le_u32(&mut data, mask);
+            gpio.write(LEGACY_GPIO_MAPPED_IO_START, GPIOIC, &data);
+        }
     }
 }

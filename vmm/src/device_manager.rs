@@ -30,7 +30,13 @@ use std::os::unix::io::{AsFd, AsRawFd, FromRawFd};
 #[cfg(not(target_arch = "riscv64"))]
 use std::path::Path;
 use std::path::PathBuf;
+#[cfg(target_arch = "aarch64")]
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
+#[cfg(target_arch = "aarch64")]
+use std::thread;
+#[cfg(target_arch = "aarch64")]
+use std::time::Duration;
 #[cfg(not(target_arch = "riscv64"))]
 use std::time::Instant;
 use std::{iter, path, process, result, sync};
@@ -1204,6 +1210,8 @@ pub struct DeviceManager {
     #[cfg(target_arch = "aarch64")]
     // GPIO device for AArch64
     gpio_device: Option<Arc<Mutex<legacy::Gpio>>>,
+    #[cfg(target_arch = "aarch64")]
+    gpio_power_button_pressed: Arc<AtomicBool>,
 
     // pvpanic device
     pvpanic_device: Option<Arc<Mutex<devices::PvPanicDevice>>>,
@@ -1544,6 +1552,8 @@ impl DeviceManager {
             virtio_mem_devices: Vec::new(),
             #[cfg(target_arch = "aarch64")]
             gpio_device: None,
+            #[cfg(target_arch = "aarch64")]
+            gpio_power_button_pressed: Arc::new(AtomicBool::new(false)),
             pvpanic_device: None,
             force_access_platform,
             boot_id_list,
@@ -6056,20 +6066,39 @@ impl DeviceManager {
 
     #[cfg(target_arch = "aarch64")]
     pub fn notify_power_button(&self) -> DeviceManagerResult<()> {
+        const GPIO_KEY_RELEASE_DELAY: Duration = Duration::from_millis(100);
+
         // There are two use cases:
         // 1. Users will use direct kernel boot with device tree.
         // 2. Users will use ACPI+UEFI boot.
 
         // Trigger a GPIO pin 3 event to satisfy use case 1.
-        if let Err(e) = self
-            .gpio_device
-            .as_ref()
-            .unwrap()
-            .lock()
-            .unwrap()
-            .trigger_key(3)
-        {
+        let gpio_device = Arc::clone(self.gpio_device.as_ref().unwrap());
+        if let Err(e) = gpio_device.lock().unwrap().trigger_key(3) {
             warn!("Failed to trigger GPIO power button: {e}");
+        } else if self
+            .gpio_power_button_pressed
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            let pressed = Arc::clone(&self.gpio_power_button_pressed);
+            if let Err(e) = thread::Builder::new()
+                .name("gpio-key-release".to_string())
+                .spawn(move || {
+                    thread::sleep(GPIO_KEY_RELEASE_DELAY);
+                    let mut gpio = gpio_device.lock().unwrap();
+                    let res = gpio.release_key(3);
+                    pressed.store(false, Ordering::Release);
+                    drop(gpio);
+                    if let Err(e) = res {
+                        warn!("Failed to release GPIO power button: {e}");
+                    }
+                })
+            {
+                self.gpio_power_button_pressed
+                    .store(false, Ordering::Release);
+                warn!("Failed to spawn GPIO key release thread: {e}");
+            }
         }
         // Trigger a GED power button event to satisfy use case 2.
         self.ged_notification_device
