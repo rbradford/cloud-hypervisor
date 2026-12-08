@@ -290,20 +290,15 @@ impl VsockChannel for VsockMuxer {
             pkt.hdr()
         );
 
-        // If this packet has an unsupported type, we must send back an RST.
-        //
-        if SocketType::try_from(pkt.type_()).is_err() {
-            self.enq_rst(pkt.dst_port(), pkt.src_port(), pkt.type_());
+        // Only handle packets from this guest addressed to the host.
+        if pkt.src_cid() != self.cid || pkt.dst_cid() != uapi::VSOCK_HOST_CID {
+            debug!("vsock: dropping misaddressed guest packet: {:?}", pkt.hdr());
             return Ok(());
         }
 
-        // We don't know how to handle packets addressed to other CIDs. We only handle the host
-        // part of the guest - host communication here.
-        if pkt.dst_cid() != uapi::VSOCK_HOST_CID {
-            info!(
-                "vsock: dropping guest packet for unknown CID: {:?}",
-                pkt.hdr()
-            );
+        // If this packet has an unsupported type, we must send back an RST.
+        if SocketType::try_from(pkt.type_()).is_err() {
+            self.enq_rst(pkt.dst_port(), pkt.src_port(), pkt.type_());
             return Ok(());
         }
 
@@ -1233,10 +1228,17 @@ mod tests {
             assert_eq!(ctx.pkt.dst_port(), PEER_PORT);
         }
 
-        // Any packet addressed to anything other than VSOCK_VHOST_CID should get dropped.
+        // Any packet addressed to anything other than VSOCK_HOST_CID or with the wrong
+        // source CID should get dropped without generating an RST.
         assert!(!ctx.muxer.has_pending_rx());
         ctx.init_pkt(LOCAL_PORT, PEER_PORT, uapi::VSOCK_OP_REQUEST)
             .set_dst_cid(uapi::VSOCK_HOST_CID + 1);
+        ctx.send();
+        assert!(!ctx.muxer.has_pending_rx());
+
+        ctx.init_pkt(LOCAL_PORT, PEER_PORT, uapi::VSOCK_OP_REQUEST)
+            .set_src_cid(u64::from(PEER_CID) + 1)
+            .set_type(SOCK_DGRAM);
         ctx.send();
         assert!(!ctx.muxer.has_pending_rx());
 
