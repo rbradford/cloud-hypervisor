@@ -695,29 +695,38 @@ impl FwCfg {
         Ok(())
     }
 
+    fn copy_prefix(src: &[u8], start: usize, data: &mut [u8]) {
+        if let Some(src) = src.get(start..) {
+            let n = cmp::min(src.len(), data.len());
+            data[..n].copy_from_slice(&src[..n]);
+            data[n..].fill(0);
+        } else {
+            data.fill(0);
+        }
+    }
+
     fn read_content(content: &FwCfgContent, offset: u32, data: &mut [u8]) -> Result<()> {
         let start = offset as usize;
-        let end = start + data.len();
         match content {
-            FwCfgContent::Bytes(b) => {
-                if end <= b.len() {
-                    data.copy_from_slice(&b[start..end]);
-                }
-            }
-            FwCfgContent::Slice(s) => {
-                if end <= s.len() {
-                    data.copy_from_slice(&s[start..end]);
-                }
-            }
+            FwCfgContent::Bytes(b) => Self::copy_prefix(b, start, data),
+            FwCfgContent::Slice(s) => Self::copy_prefix(s, start, data),
             FwCfgContent::File(o, f) => {
-                f.read_exact_at(data, o + offset as u64)?;
-            }
-            FwCfgContent::U32(n) => {
-                let bytes = n.to_le_bytes();
-                if end <= bytes.len() {
-                    data.copy_from_slice(&bytes[start..end]);
+                let mut filled = 0;
+                while filled < data.len() {
+                    let file_offset = o
+                        .checked_add(u64::from(offset))
+                        .and_then(|v| v.checked_add(filled as u64))
+                        .ok_or_else(|| Error::from(ErrorKind::InvalidInput))?;
+                    match f.read_at(&mut data[filled..], file_offset) {
+                        Ok(0) => break,
+                        Ok(n) => filled += n,
+                        Err(e) if e.kind() == ErrorKind::Interrupted => continue,
+                        Err(e) => return Err(e),
+                    }
                 }
+                data[filled..].fill(0);
             }
+            FwCfgContent::U32(n) => Self::copy_prefix(&n.to_le_bytes(), start, data),
         }
         Ok(())
     }
@@ -726,7 +735,11 @@ impl FwCfg {
         if let Ok(content) = self.get_selected_content()
             && Self::read_content(content, self.data_offset, data).is_ok()
         {
-            self.data_offset += data.len() as u32;
+            self.data_offset = self
+                .data_offset
+                .saturating_add(u32::try_from(data.len()).unwrap_or(u32::MAX));
+        } else {
+            data.fill(0);
         }
     }
 }
