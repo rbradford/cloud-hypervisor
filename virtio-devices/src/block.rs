@@ -1126,6 +1126,11 @@ impl Block {
     }
 
     fn set_writeback_mode(&mut self, enabled: bool) {
+        if self.config.writeback == enabled as u8
+            && self.writeback.load(Ordering::Acquire) == enabled
+        {
+            return;
+        }
         self.config.writeback = enabled as u8;
         self.writeback.store(enabled, Ordering::Release);
         info!(
@@ -1182,6 +1187,8 @@ impl VirtioDevice for Block {
 
     fn ack_features(&mut self, value: u64) {
         self.common.ack_features(value);
+        let writeback = self.is_writeback_enabled(true);
+        self.set_writeback_mode(writeback);
     }
 
     fn read_config(&self, offset: u64, data: &mut [u8]) {
@@ -2006,5 +2013,23 @@ mod tests {
             let status = process_one_request(req_type, features);
             assert_eq!(status[0], expected as u8);
         }
+    }
+
+    #[test]
+    fn writeback_config_reflects_negotiated_features_before_activate() {
+        use vmm_sys_util::tempdir::TempDir;
+
+        let dir = TempDir::new_with_prefix("/dev/shm/ch-wce").unwrap();
+        let mut block = make_block_with_serial(dir.as_path(), None, 1);
+        let offset = mem::offset_of!(VirtioBlockConfig, writeback) as u64;
+        let mut val = [0xffu8; 1];
+
+        block.ack_features(1u64 << VIRTIO_BLK_F_CONFIG_WCE);
+        block.read_config(offset, &mut val);
+        assert_eq!(val[0], 0);
+
+        block.ack_features((1u64 << VIRTIO_BLK_F_CONFIG_WCE) | (1u64 << VIRTIO_BLK_F_FLUSH));
+        block.read_config(offset, &mut val);
+        assert_eq!(val[0], 1);
     }
 }
