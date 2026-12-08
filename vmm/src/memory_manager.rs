@@ -860,7 +860,7 @@ impl BusDevice for MemoryManager {
                 BASE_OFFSET_LOW | BASE_OFFSET_HIGH | LENGTH_OFFSET_LOW | LENGTH_OFFSET_HIGH
             ) && data.len() != 4
             {
-                warn!(
+                debug!(
                     "Invalid sized read ({}) of memory manager register {offset:#x}",
                     data.len()
                 );
@@ -895,7 +895,7 @@ impl BusDevice for MemoryManager {
                 }
             }
         } else {
-            warn!("Out of range memory slot: {}", self.selected_slot);
+            debug!("Out of range memory slot: {}", self.selected_slot);
         }
     }
 
@@ -917,10 +917,10 @@ impl BusDevice for MemoryManager {
                     }
                     // Trigger removal of "DIMM"
                     if data[0] & (1 << EJECT_FLAG) == 1 << EJECT_FLAG {
-                        warn!("Ejection of memory not currently supported");
+                        debug!("Ejection of memory not currently supported");
                     }
                 } else {
-                    warn!("Out of range memory slot: {}", self.selected_slot);
+                    debug!("Out of range memory slot: {}", self.selected_slot);
                 }
             }
             _ => {
