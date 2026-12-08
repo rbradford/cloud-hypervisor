@@ -17,7 +17,7 @@ use vfio_user::{Client, Error as VfioUserError};
 use vm_allocator::page_size::get_page_size;
 use vm_allocator::{GuestMemoryNotification, GuestRegion, GuestRegionError, MemorySlotAllocator};
 use vm_device::Resource;
-use vm_device::dma_mapping::{ExternalDmaMapping, ExternalDmaMappingError};
+use vm_device::dma_mapping::{DmaMapFlags, ExternalDmaMapping, ExternalDmaMappingError};
 use vm_device::interrupt::{InterruptManager, InterruptSourceGroup, MsiIrqGroupConfig};
 use vm_memory::{Address, GuestAddress, GuestAddressSpace, GuestMemoryBackend, GuestMemoryRegion};
 use vm_migration::{Migratable, MigratableError, Pausable, Snapshot, Snapshottable, Transportable};
@@ -460,6 +460,25 @@ where
     M::M: GuestMemoryBackend,
 {
     fn map(&self, iova: u64, gpa: u64, size: u64) -> result::Result<(), ExternalDmaMappingError> {
+        self.map_with_flags(iova, gpa, size, DmaMapFlags::READ | DmaMapFlags::WRITE)
+    }
+
+    fn map_with_flags(
+        &self,
+        iova: u64,
+        gpa: u64,
+        size: u64,
+        flags: DmaMapFlags,
+    ) -> result::Result<(), ExternalDmaMappingError> {
+        if flags.is_empty() {
+            return Err(ExternalDmaMappingError::UnsupportedFlags {
+                iova,
+                gpa,
+                size,
+                flags,
+            });
+        }
+
         let mem = self.memory.memory();
         let guest_addr = GuestAddress(gpa);
         let region = mem
@@ -487,10 +506,24 @@ where
             },
         )?;
 
+        let mut vfio_flags = vfio_user::DmaMapFlags::empty();
+        if flags.contains(DmaMapFlags::READ) {
+            vfio_flags |= vfio_user::DmaMapFlags::READ;
+        }
+        if flags.contains(DmaMapFlags::WRITE) {
+            vfio_flags |= vfio_user::DmaMapFlags::WRITE;
+        }
+
         self.client
             .lock()
             .unwrap()
-            .dma_map(offset, iova, size, file_offset.file().as_raw_fd())
+            .dma_map_with_flags(
+                offset,
+                iova,
+                size,
+                file_offset.file().as_raw_fd(),
+                vfio_flags,
+            )
             .map_err(|e| ExternalDmaMappingError::Map {
                 iova,
                 gpa,
@@ -540,10 +573,14 @@ where
 mod tests {
     use std::fs::File;
     use std::io::Write;
-    use std::thread;
+    use std::{assert_matches, thread};
 
-    use vfio_user::{DmaMapFlags, DmaUnmapFlags, IrqInfo, Server, ServerBackend};
+    use vfio_user::{
+        DmaMapFlags as VfioUserDmaMapFlags, DmaUnmapFlags, IrqInfo, Server, ServerBackend,
+    };
+    use vm_memory::{FileOffset, GuestMemoryAtomic, GuestMemoryMmap};
     use vmm_sys_util::tempdir::TempDir;
+    use vmm_sys_util::tempfile::TempFile;
 
     use super::*;
 
@@ -563,7 +600,7 @@ mod tests {
 
         fn dma_map(
             &mut self,
-            _: DmaMapFlags,
+            _: VfioUserDmaMapFlags,
             _: u64,
             _: u64,
             _: u64,
@@ -650,6 +687,89 @@ mod tests {
                 (1019, 1, 0),
                 (1020, 16, 16),
                 (1036, 17, 0),
+            ]
+        );
+    }
+
+    #[test]
+    fn dma_mapping_passes_permissions_to_vfio_user() {
+        #[derive(Default)]
+        struct DmaBackend(Vec<(u64, VfioUserDmaMapFlags)>);
+
+        impl ServerBackend for DmaBackend {
+            fn region_read(&mut self, _: u32, _: u64, _: &mut [u8]) -> io::Result<()> {
+                unreachable!()
+            }
+
+            fn region_write(&mut self, _: u32, _: u64, _: &[u8]) -> io::Result<()> {
+                unreachable!()
+            }
+
+            fn dma_map(
+                &mut self,
+                flags: VfioUserDmaMapFlags,
+                _offset: u64,
+                address: u64,
+                _size: u64,
+                _fd: Option<File>,
+            ) -> io::Result<()> {
+                self.0.push((address, flags));
+                Ok(())
+            }
+
+            fn dma_unmap(&mut self, _: DmaUnmapFlags, _: u64, _: u64) -> io::Result<()> {
+                unreachable!()
+            }
+
+            fn reset(&mut self) -> io::Result<()> {
+                unreachable!()
+            }
+
+            fn set_irqs(&mut self, _: u32, _: u32, _: u32, _: u32, _: Vec<File>) -> io::Result<()> {
+                unreachable!()
+            }
+        }
+
+        let dir = TempDir::new().unwrap();
+        let path = dir.as_path().join("vfio.sock");
+        let server = Server::new(&path, false, Vec::new(), Vec::new()).unwrap();
+        let server_thread = thread::spawn(move || {
+            let mut backend = DmaBackend::default();
+            server.run(&mut backend).unwrap();
+            backend.0
+        });
+
+        let backing = TempFile::new().unwrap().into_file();
+        backing.set_len(0x10000).unwrap();
+        let mem = GuestMemoryMmap::<()>::from_ranges_with_files(&[(
+            GuestAddress(0),
+            0x10000,
+            Some(FileOffset::new(backing, 0)),
+        )])
+        .unwrap();
+        let client = Arc::new(Mutex::new(Client::new(&path).unwrap()));
+        let mapping =
+            VfioUserDmaMapping::new(Arc::clone(&client), Arc::new(GuestMemoryAtomic::new(mem)));
+
+        assert_matches!(
+            mapping.map_with_flags(0x1000, 0x2000, 0x1000, DmaMapFlags::empty()),
+            Err(ExternalDmaMappingError::UnsupportedFlags { .. })
+        );
+        mapping
+            .map_with_flags(0x1000, 0x2000, 0x1000, DmaMapFlags::READ)
+            .unwrap();
+        mapping
+            .map_with_flags(0x2000, 0x3000, 0x1000, DmaMapFlags::WRITE)
+            .unwrap();
+        mapping.map(0x3000, 0x4000, 0x1000).unwrap();
+
+        client.lock().unwrap().shutdown().unwrap();
+        assert_eq!(
+            server_thread.join().unwrap(),
+            vec![
+                (0x1000, VfioUserDmaMapFlags::READ),
+                (0x2000, VfioUserDmaMapFlags::WRITE),
+                (0x3000, VfioUserDmaMapFlags::READ_WRITE),
             ]
         );
     }
