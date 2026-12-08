@@ -884,8 +884,8 @@ impl VcpuState {
 
     /// Sends a signal to the underlying thread.
     ///
-    /// Please call [`Self::wait_until_signal_acknowledged`] afterward to block
-    /// until the vCPU thread has acknowledged the signal.
+    /// Call [`wait_for_vcpu_signal`] afterward to block until the vCPU thread
+    /// has acknowledged the signal.
     ///
     /// If the thread is in KVM_RUN (or MSHV_RUN_VP or equivalent), this kicks
     /// the thread out of kernel space. If the thread is in user-space, the
@@ -900,30 +900,6 @@ impl VcpuState {
                 libc::pthread_kill(handle.as_pthread_t() as _, SIGRTMIN());
             }
         }
-    }
-
-    /// Blocks until the vCPU thread has acknowledged the signal. It retries to send
-    /// the signal every 10ms. Times out after 1000ms.
-    ///
-    /// This is the counterpart of [`Self::signal_thread`].
-    fn wait_until_signal_acknowledged(&self) -> Result<()> {
-        if let Some(_handle) = self.handle.as_ref() {
-            for attempt in 1..=100 {
-                if self
-                    .vcpu_run_interrupted
-                    .wait_timeout(true, time::Duration::from_millis(10))
-                {
-                    return Ok(());
-                }
-                if attempt < 100 {
-                    let ms = attempt * 10;
-                    warn!("vCPU thread did not respond in {ms}ms to signal - retrying");
-                    self.signal_thread();
-                }
-            }
-            return Err(Error::SignalAcknowledgeTimeout);
-        }
-        Ok(())
     }
 
     fn join_thread(&mut self) -> Result<()> {
@@ -1458,7 +1434,10 @@ impl CpuManager {
                             // loads and stores to different atomics and we need
                             // to see them in a consistent order in all threads
 
-                            if vcpus_pause_signalled.load(Ordering::SeqCst) {
+                            if vcpus_pause_signalled.load(Ordering::SeqCst)
+                                && !vcpus_kill_signalled.load(Ordering::SeqCst)
+                                && !vcpu_kill.load(Ordering::SeqCst)
+                            {
                                 // As a pause can be caused by PIO & MMIO exits then we need to ensure they are
                                 // completed by returning to KVM_RUN. From the kernel docs:
                                 //
@@ -1487,10 +1466,17 @@ impl CpuManager {
 
                                 vcpu_paused.set(true);
                                 vcpu_run_interrupted.set(true);
-                                while vcpus_pause_signalled.load(Ordering::SeqCst) {
+                                while vcpus_pause_signalled.load(Ordering::SeqCst)
+                                    && !vcpus_kill_signalled.load(Ordering::SeqCst)
+                                    && !vcpu_kill.load(Ordering::SeqCst)
+                                {
                                     thread::park();
                                 }
-                                vcpu_run_interrupted.set(false);
+                                if !vcpus_kill_signalled.load(Ordering::SeqCst)
+                                    && !vcpu_kill.load(Ordering::SeqCst)
+                                {
+                                    vcpu_run_interrupted.set(false);
+                                }
                                 vcpu_paused.set(false);
                             }
 
@@ -1793,8 +1779,8 @@ impl CpuManager {
 
     /// Signals all vCPU threads and waits for them to ACK the interruption.
     ///
-    /// Calls [`VcpuState::signal_thread`] and
-    /// [`VcpuState::wait_until_signal_acknowledged`] for each vCPU.
+    /// Calls [`VcpuState::signal_thread`] and [`wait_for_vcpu_signal`] for
+    /// each vCPU.
     fn signal_vcpus(&mut self) -> Result<()> {
         let vcpu_count = self.vcpu_states.lock().unwrap().len();
 
@@ -1810,8 +1796,7 @@ impl CpuManager {
             vcpu_states[cpu_id].signal_thread();
         }
         for cpu_id in 0..vcpu_count {
-            let vcpu_states = self.vcpu_states.lock().unwrap();
-            vcpu_states[cpu_id].wait_until_signal_acknowledged()?;
+            wait_for_vcpu_signal(&self.vcpu_states, cpu_id)?;
         }
 
         Ok(())
@@ -3498,6 +3483,7 @@ impl AcpiCpuHotplugController {
             info!("Removing vCPU: cpu_id = {cpu_id}");
             state.kill.store(true, Ordering::SeqCst);
             state.signal_thread();
+            state.unpark_thread();
         }
 
         if let Err(e) = wait_for_vcpu_signal(&self.vcpu_states, cpu_idx)
