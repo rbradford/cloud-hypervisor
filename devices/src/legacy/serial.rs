@@ -429,7 +429,15 @@ impl Snapshottable for Serial {
     }
 }
 
-impl Pausable for Serial {}
+impl Pausable for Serial {
+    fn resume(&mut self) -> result::Result<(), MigratableError> {
+        if self.highest_pending_interrupt() != IIR_NONE_BIT {
+            self.trigger_interrupt()
+                .map_err(|e| MigratableError::Resume(e.into()))?;
+        }
+        Ok(())
+    }
+}
 impl Transportable for Serial {}
 impl Migratable for Serial {}
 
