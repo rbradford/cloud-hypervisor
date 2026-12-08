@@ -10,12 +10,14 @@ use std::os::unix::io::AsRawFd;
 use std::sync::{Arc, Barrier};
 use std::{fmt, io, mem, ptr, result};
 
+use anyhow::anyhow;
 use log::{debug, warn};
 use pci::{
-    BarReprogrammingParams, PciBarConfiguration, PciBarPrefetchable, PciBarRegionType, PciBdf,
-    PciClassCode, PciConfiguration, PciDevice, PciDeviceError, PciHeaderType, PciSubclass,
-    UNASSIGNED_BAR_ADDRESS,
+    BarReprogrammingParams, PCI_CONFIGURATION_ID, PciBarConfiguration, PciBarPrefetchable,
+    PciBarRegionType, PciBdf, PciClassCode, PciConfiguration, PciDevice, PciDeviceError,
+    PciHeaderType, PciSubclass, UNASSIGNED_BAR_ADDRESS,
 };
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use vm_allocator::GuestMemory;
 use vm_allocator::page_size::get_page_size;
@@ -55,6 +57,10 @@ pub enum Error {
     UnknownFunctionCode(u64),
     #[error("Libc call fail")]
     LibcFail(#[source] io::Error),
+    #[error("Failed to retrieve PciConfigurationState")]
+    RetrievePciConfigurationState(#[source] MigratableError),
+    #[error("Failed to restore PvmemcontrolDevice state")]
+    RestoreState(#[source] MigratableError),
 }
 
 #[derive(Copy, Clone)]
@@ -310,6 +316,25 @@ enum PvmemcontrolState {
     Broken,
 }
 
+#[derive(Serialize, Deserialize)]
+struct PvmemcontrolDeviceState {
+    payload: u64,
+    command: u32,
+    state: PvmemcontrolDeviceMode,
+}
+
+#[derive(Serialize, Deserialize)]
+enum PvmemcontrolDeviceMode {
+    PercpuInit {
+        port_buf_map: Vec<(u32, u64)>,
+        next_conn: u32,
+    },
+    Ready {
+        port_buf_map: Vec<(u32, u64)>,
+    },
+    Broken,
+}
+
 pub struct PvmemcontrolDevice {
     id: String,
     bdf: PciBdf,
@@ -321,7 +346,15 @@ pub struct PvmemcontrolDevice {
 }
 
 impl PvmemcontrolDevice {
-    pub fn new(id: String, bdf: PciBdf, mem: GuestMemory) -> Self {
+    pub fn new(
+        id: String,
+        bdf: PciBdf,
+        mem: GuestMemory,
+        snapshot: Option<&Snapshot>,
+    ) -> Result<Self, Error> {
+        let pci_configuration_state = vm_migration::state_from_id(snapshot, PCI_CONFIGURATION_ID)
+            .map_err(Error::RetrievePciConfigurationState)?;
+
         let configuration = PciConfiguration::new(
             PVMEMCONTROL_VENDOR_ID,
             PVMEMCONTROL_DEVICE_ID,
@@ -333,10 +366,22 @@ impl PvmemcontrolDevice {
             PVMEMCONTROL_SUBSYSTEM_VENDOR_ID,
             PVMEMCONTROL_SUBSYSTEM_ID,
             None,
-            None,
+            pci_configuration_state,
         );
-        let (transport, state) = Self::error_state();
-        PvmemcontrolDevice {
+
+        let saved_state: Option<PvmemcontrolDeviceState> = snapshot
+            .map(|s| s.to_state::<Option<PvmemcontrolDeviceState>>())
+            .transpose()
+            .map_err(Error::RestoreState)?
+            .flatten();
+
+        let (transport, state) = if let Some(saved) = saved_state {
+            Self::restore_state(&mem, saved)?
+        } else {
+            Self::error_state()
+        };
+
+        Ok(PvmemcontrolDevice {
             id,
             bdf,
             configuration,
@@ -344,7 +389,100 @@ impl PvmemcontrolDevice {
             transport,
             state,
             modified_vmas: BTreeSet::new(),
+        })
+    }
+
+    fn serialize_port_buf_map(map: &HashMap<GuestConnection, GuestAddress>) -> Vec<(u32, u64)> {
+        let mut entries: Vec<(u32, u64)> = map
+            .iter()
+            .map(|(conn, addr)| (conn.command, addr.0))
+            .collect();
+        entries.sort_unstable_by_key(|&(conn, _)| conn);
+        entries
+    }
+
+    fn restore_port_buf_map(
+        mem: &GuestMemory,
+        entries: Vec<(u32, u64)>,
+    ) -> Result<HashMap<GuestConnection, GuestAddress>, Error> {
+        if entries.len() > MAX_CONNECTIONS {
+            return Err(Error::RestoreState(MigratableError::Restore(anyhow!(
+                "Too many pvmemcontrol connections: {}",
+                entries.len()
+            ))));
         }
+        let min_buf_len = size_of::<PvmemcontrolResp>().max(size_of::<PvmemcontrolReq>());
+        let memory = mem.memory();
+        let mut map = HashMap::with_capacity(entries.len());
+        for (raw_conn, raw_addr) in entries {
+            let conn = GuestConnection::try_from(raw_conn)
+                .map_err(|e| Error::RestoreState(MigratableError::Restore(anyhow!("{e}"))))?;
+            let addr = GuestAddress(raw_addr);
+            if !memory.check_range(addr, min_buf_len) {
+                return Err(Error::RestoreState(MigratableError::Restore(anyhow!(
+                    "Invalid pvmemcontrol buffer address: {:#x}",
+                    addr.0
+                ))));
+            }
+            map.insert(conn, addr);
+        }
+        Ok(map)
+    }
+
+    fn state(&self) -> PvmemcontrolDeviceState {
+        let state = match &self.state {
+            PvmemcontrolState::PercpuInit(init) => PvmemcontrolDeviceMode::PercpuInit {
+                port_buf_map: Self::serialize_port_buf_map(&init.port_buf_map),
+                next_conn: init.next_conn.command,
+            },
+            PvmemcontrolState::Ready(map) => PvmemcontrolDeviceMode::Ready {
+                port_buf_map: Self::serialize_port_buf_map(map),
+            },
+            PvmemcontrolState::Broken => PvmemcontrolDeviceMode::Broken,
+        };
+        PvmemcontrolDeviceState {
+            payload: self.transport.payload.value,
+            command: self.transport.command as u32,
+            state,
+        }
+    }
+
+    fn restore_state(
+        mem: &GuestMemory,
+        saved: PvmemcontrolDeviceState,
+    ) -> Result<(PvmemcontrolTransport, PvmemcontrolState), Error> {
+        let command = PvmemcontrolTransportCommand::try_from(saved.command).map_err(|()| {
+            Error::RestoreState(MigratableError::Restore(anyhow!(
+                "Invalid pvmemcontrol transport command: {:#x}",
+                saved.command
+            )))
+        })?;
+        let transport = PvmemcontrolTransport {
+            payload: PvmemcontrolTransportPayload {
+                value: saved.payload,
+            },
+            command,
+            _padding: 0,
+        };
+        let state = match saved.state {
+            PvmemcontrolDeviceMode::PercpuInit {
+                port_buf_map,
+                next_conn,
+            } => {
+                let port_buf_map = Self::restore_port_buf_map(mem, port_buf_map)?;
+                let next_conn = GuestConnection::try_from(next_conn)
+                    .map_err(|e| Error::RestoreState(MigratableError::Restore(anyhow!("{e}"))))?;
+                PvmemcontrolState::PercpuInit(PercpuInitState {
+                    port_buf_map,
+                    next_conn,
+                })
+            }
+            PvmemcontrolDeviceMode::Ready { port_buf_map } => {
+                PvmemcontrolState::Ready(Self::restore_port_buf_map(mem, port_buf_map)?)
+            }
+            PvmemcontrolDeviceMode::Broken => PvmemcontrolState::Broken,
+        };
+        Ok((transport, state))
     }
 
     fn register_percpu_buf(
@@ -954,7 +1092,7 @@ impl Snapshottable for PvmemcontrolDevice {
     }
 
     fn snapshot(&mut self) -> result::Result<Snapshot, MigratableError> {
-        let mut snapshot = Snapshot::new_from_state(&())?;
+        let mut snapshot = Snapshot::new_from_state(&self.state())?;
 
         // Snapshot PciConfiguration
         snapshot.add_snapshot(self.configuration.id(), self.configuration.snapshot()?);
@@ -1016,7 +1154,7 @@ mod tests {
             Some(FileOffset::new(file.try_clone().unwrap(), 0)),
         )])
         .unwrap();
-        let mut dev = PvmemcontrolDevice::new("test".to_string(), 0.into(), mem);
+        let mut dev = PvmemcontrolDevice::new("test".to_string(), 0.into(), mem, None).unwrap();
 
         // A range starting in guest RAM but running past the region end.
         dev.process_request(FunctionCode::Dontneed, 0, 2 * REGION_SIZE as u64, 0)
@@ -1032,9 +1170,10 @@ mod tests {
     #[test]
     fn empty_transport_reads_back_zeroed() {
         let mem = GuestMemory::from_ranges(&[(GuestAddress(0), 0x1000)]).unwrap();
-        let mut reset_dev = PvmemcontrolDevice::new("test".to_string(), 0.into(), mem.clone());
+        let mut reset_dev =
+            PvmemcontrolDevice::new("test".to_string(), 0.into(), mem.clone(), None).unwrap();
         reset_dev.run_command(PvmemcontrolTransportCommand::Reset);
-        let error_dev = PvmemcontrolDevice::new("test".to_string(), 0.into(), mem);
+        let error_dev = PvmemcontrolDevice::new("test".to_string(), 0.into(), mem, None).unwrap();
 
         for dev in [reset_dev, error_dev] {
             let mut data = [0xffu8; PVMEMCONTROL_DEVICE_MMIO_SIZE as usize];
@@ -1053,7 +1192,8 @@ mod tests {
     fn mprotect_restrictive_codes_return_eopnotsupp() {
         let page_size = get_page_size() as usize;
         let mem = GuestMemory::from_ranges(&[(GuestAddress(0), page_size)]).unwrap();
-        let mut dev = PvmemcontrolDevice::new("test".to_string(), 0.into(), mem.clone());
+        let mut dev =
+            PvmemcontrolDevice::new("test".to_string(), 0.into(), mem.clone(), None).unwrap();
 
         for code in [
             FunctionCode::MprotectNone,
@@ -1082,7 +1222,7 @@ mod tests {
     #[test]
     fn register_percpu_buf_enforces_connection_cap() {
         let mem = GuestMemory::from_ranges(&[(GuestAddress(0), 0x1000)]).unwrap();
-        let mut dev = PvmemcontrolDevice::new("test".to_string(), 0.into(), mem);
+        let mut dev = PvmemcontrolDevice::new("test".to_string(), 0.into(), mem, None).unwrap();
         dev.run_command(PvmemcontrolTransportCommand::Reset);
 
         for _ in 0..MAX_CONNECTIONS {
@@ -1116,7 +1256,8 @@ mod tests {
             Some(FileOffset::new(file, 0)),
         )])
         .unwrap();
-        let mut dev = PvmemcontrolDevice::new("test".to_string(), 0.into(), mem.clone());
+        let mut dev =
+            PvmemcontrolDevice::new("test".to_string(), 0.into(), mem.clone(), None).unwrap();
 
         for (page, code) in [
             (0usize, FunctionCode::Dontneed),
@@ -1142,7 +1283,7 @@ mod tests {
         let page_size = get_page_size() as usize;
         let region_size = (MAX_MODIFIED_VMAS + 2) * 2 * page_size;
         let mem = GuestMemory::from_ranges(&[(GuestAddress(0), region_size)]).unwrap();
-        let mut dev = PvmemcontrolDevice::new("test".to_string(), 0.into(), mem);
+        let mut dev = PvmemcontrolDevice::new("test".to_string(), 0.into(), mem, None).unwrap();
 
         for i in 0..MAX_MODIFIED_VMAS {
             let addr = (i * 2 * page_size) as u64;
@@ -1174,5 +1315,100 @@ mod tests {
         dev.process_request(FunctionCode::Dontdump, extra, page_size as u64, 0)
             .unwrap();
         assert_eq!(dev.modified_vmas.len(), MAX_MODIFIED_VMAS);
+    }
+
+    #[test]
+    fn snapshot_and_restore_ready_state_and_pci_config() {
+        let mem = GuestMemory::from_ranges(&[(GuestAddress(0), 0x2000)]).unwrap();
+        let mut dev =
+            PvmemcontrolDevice::new("test".to_string(), 0.into(), mem.clone(), None).unwrap();
+
+        let bar_addr = 0x1000_0000u64;
+        dev.configure_bars(None).unwrap();
+        dev.write_config_register(4, 0, &(bar_addr as u32).to_le_bytes());
+        dev.write_config_register(1, 0, &0x0002u16.to_le_bytes());
+
+        dev.run_command(PvmemcontrolTransportCommand::Reset);
+        dev.write_transport(0, &0x100u64.to_le_bytes());
+        dev.run_command(PvmemcontrolTransportCommand::Register);
+        let conn = u64::from_le(dev.transport.payload.value) as u32;
+        dev.run_command(PvmemcontrolTransportCommand::Ready);
+
+        let snap = dev.snapshot().unwrap();
+        let mut restored =
+            PvmemcontrolDevice::new("test".to_string(), 0.into(), mem.clone(), Some(&snap))
+                .unwrap();
+        restored
+            .configure_bars(Some(vec![Resource::PciBar {
+                index: 0,
+                base: bar_addr,
+                size: PVMEMCONTROL_DEVICE_MMIO_SIZE,
+                type_: vm_device::PciBarType::Mmio32,
+                prefetchable: false,
+            }]))
+            .unwrap();
+
+        assert_eq!(restored.read_config_register(4), bar_addr as u32);
+        assert_eq!(restored.read_config_register(1) & 0x0002, 0x0002);
+
+        let req = PvmemcontrolReq {
+            func_code: (FunctionCode::Info as u64).into(),
+            ..Default::default()
+        };
+        mem.memory()
+            .write_slice(req.as_bytes(), GuestAddress(0x100))
+            .unwrap();
+        restored.write_bar(0, 8, &conn.to_le_bytes());
+
+        let mut resp = PvmemcontrolResp::new_zeroed();
+        mem.memory()
+            .read_slice(resp.as_mut_bytes(), GuestAddress(0x100))
+            .unwrap();
+        assert_eq!(resp.ret_errno.get(), 0);
+        assert_eq!(resp.ret_value.get(), get_page_size());
+    }
+
+    #[test]
+    fn snapshot_and_restore_percpu_init_and_legacy_null() {
+        let mem = GuestMemory::from_ranges(&[(GuestAddress(0), 0x2000)]).unwrap();
+        let mut dev =
+            PvmemcontrolDevice::new("test".to_string(), 0.into(), mem.clone(), None).unwrap();
+        dev.configure_bars(None).unwrap();
+        dev.write_config_register(4, 0, &0x2000_0000u32.to_le_bytes());
+
+        dev.run_command(PvmemcontrolTransportCommand::Reset);
+        dev.write_transport(0, &0x100u64.to_le_bytes());
+        dev.run_command(PvmemcontrolTransportCommand::Register);
+        let conn0 = u64::from_le(dev.transport.payload.value) as u32;
+
+        // Restore PercpuInit state and register a second buffer before Ready.
+        let snap = dev.snapshot().unwrap();
+        let mut restored =
+            PvmemcontrolDevice::new("test".to_string(), 0.into(), mem.clone(), Some(&snap))
+                .unwrap();
+        restored.write_transport(0, &0x200u64.to_le_bytes());
+        restored.run_command(PvmemcontrolTransportCommand::Register);
+        let conn1 = u64::from_le(restored.transport.payload.value) as u32;
+        assert_ne!(conn0, conn1);
+        restored.run_command(PvmemcontrolTransportCommand::Ready);
+        assert_eq!(
+            restored.find_connection(GuestConnection::new(conn0)),
+            Some(GuestAddress(0x100))
+        );
+        assert_eq!(
+            restored.find_connection(GuestConnection::new(conn1)),
+            Some(GuestAddress(0x200))
+        );
+
+        // Legacy snapshot with null device state still restores PCI config.
+        let mut legacy = Snapshot::new_from_state(&()).unwrap();
+        legacy.add_snapshot(
+            dev.configuration.id(),
+            dev.configuration.snapshot().unwrap(),
+        );
+        let mut from_legacy =
+            PvmemcontrolDevice::new("test".to_string(), 0.into(), mem, Some(&legacy)).unwrap();
+        assert_eq!(from_legacy.read_config_register(4), 0x2000_0000);
+        assert!(matches!(from_legacy.state, PvmemcontrolState::Broken));
     }
 }
