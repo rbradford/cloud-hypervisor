@@ -13,9 +13,7 @@
 //! only firmware must implement mechanism to interact with this fw_cfg device
 use std::ffi::CString;
 use std::fs::File;
-#[cfg(target_arch = "x86_64")]
-use std::io::Error;
-use std::io::{ErrorKind, Result};
+use std::io::{Error, ErrorKind, Result};
 use std::mem::offset_of;
 use std::os::unix::fs::FileExt;
 use std::sync::{Arc, Barrier};
@@ -493,19 +491,36 @@ impl FwCfg {
     fn dma_read_content(&self, content: &FwCfgContent, len: u32, address: u64) -> Result<u32> {
         let content_size = content.size()?.saturating_sub(self.data_offset);
         let op_size = cmp::min(content_size, len);
-        let mut buf = vec![0u8; op_size as usize];
-        Self::read_content(content, self.data_offset, buf.as_mut_bytes())?;
-        let r = self
-            .memory
-            .memory()
-            .write(buf.as_bytes(), GuestAddress(address));
-        match r {
-            Err(e) => {
-                error!("fw_cfg: dma read error: {e}");
-                Err(ErrorKind::InvalidInput.into())
-            }
-            Ok(size) => Ok(size as u32),
+        let mem = self.memory.memory();
+        let map_err = |e| {
+            error!("fw_cfg: dma read error: {e}");
+            Error::from(ErrorKind::InvalidInput)
+        };
+        if op_size > 0 {
+            let mut buf = vec![0u8; op_size as usize];
+            Self::read_content(content, self.data_offset, buf.as_mut_bytes())?;
+            mem.write_slice(&buf, GuestAddress(address))
+                .map_err(map_err)?;
         }
+        const ZERO: [u8; 4096] = [0u8; 4096];
+        let mut remaining = u64::from(len - op_size);
+        if remaining > 0 {
+            let mut addr = address
+                .checked_add(u64::from(op_size))
+                .ok_or_else(|| Error::from(ErrorKind::InvalidInput))?;
+            while remaining > 0 {
+                let n = cmp::min(remaining, ZERO.len() as u64) as usize;
+                mem.write_slice(&ZERO[..n], GuestAddress(addr))
+                    .map_err(map_err)?;
+                remaining -= n as u64;
+                if remaining > 0 {
+                    addr = addr
+                        .checked_add(n as u64)
+                        .ok_or_else(|| Error::from(ErrorKind::InvalidInput))?;
+                }
+            }
+        }
+        Ok(op_size)
     }
 
     fn item_size(&self, selector: u16) -> Option<u32> {
