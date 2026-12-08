@@ -216,8 +216,8 @@ impl CpuStateManager for EmulatorCpuState {
             Register::RDX | Register::EDX | Register::DX | Register::DL | Register::DH => {
                 self.regs.get_rdx()
             }
-            Register::RSP | Register::ESP | Register::SP => self.regs.get_rsp(),
-            Register::RBP | Register::EBP | Register::BP => self.regs.get_rbp(),
+            Register::RSP | Register::ESP | Register::SP | Register::SPL => self.regs.get_rsp(),
+            Register::RBP | Register::EBP | Register::BP | Register::BPL => self.regs.get_rbp(),
             Register::RSI | Register::ESI | Register::SI | Register::SIL => self.regs.get_rsi(),
             Register::RDI | Register::EDI | Register::DI | Register::DIL => self.regs.get_rdi(),
             Register::R8 | Register::R8D | Register::R8W | Register::R8L => self.regs.get_r8(),
@@ -311,10 +311,10 @@ impl CpuStateManager for EmulatorCpuState {
             Register::RDX | Register::EDX | Register::DX | Register::DL | Register::DH => {
                 self.regs.set_rdx((self.regs.get_rdx() & mask) | reg_value);
             }
-            Register::RSP | Register::ESP | Register::SP => {
+            Register::RSP | Register::ESP | Register::SP | Register::SPL => {
                 self.regs.set_rsp((self.regs.get_rsp() & mask) | reg_value);
             }
-            Register::RBP | Register::EBP | Register::BP => {
+            Register::RBP | Register::EBP | Register::BP | Register::BPL => {
                 self.regs.set_rbp((self.regs.get_rbp() & mask) | reg_value);
             }
             Register::RSI | Register::ESI | Register::SI | Register::SIL => {

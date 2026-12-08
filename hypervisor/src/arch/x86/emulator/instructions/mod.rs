@@ -125,6 +125,10 @@ fn memory_operand_address<T: CpuStateManager>(
     state: &T,
     write: bool,
 ) -> Result<u64, PlatformError> {
+    if insn.is_ip_rel_memory_operand() {
+        return state.linearize(insn.memory_segment(), insn.ip_rel_memory_address(), write);
+    }
+
     let mut address: u64 = 0;
 
     if insn.memory_base() != iced_x86::Register::None {

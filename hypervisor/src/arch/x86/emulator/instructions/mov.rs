@@ -706,4 +706,52 @@ mod tests {
             helper(register, instruction_prefix);
         }
     }
+
+    #[test]
+    fn test_mov_rip_relative() {
+        let ip: u64 = 0x1000;
+        let target = ip + 6 + 0x10;
+        let load = [0x8b, 0x05, 0x10, 0x00, 0x00, 0x00]; // mov eax, [rip + 0x10]
+        let store = [0x89, 0x05, 0x10, 0x00, 0x00, 0x00]; // mov [rip + 0x10], eax
+
+        let mut vmm = MockVmm::new(ip, vec![], Some((target, &0x1234_5678u32.to_le_bytes())));
+        vmm.emulate_first_insn(0, &load).unwrap();
+        assert_eq!(
+            vmm.cpu_state(0).unwrap().read_reg(Register::EAX).unwrap(),
+            0x1234_5678
+        );
+
+        let mut vmm = MockVmm::new(ip, vec![(Register::EAX, 0x8765_4321)], None);
+        vmm.emulate_first_insn(0, &store).unwrap();
+        let mut mem = [0u8; 4];
+        vmm.read_memory(target, &mut mem).unwrap();
+        assert_eq!(u32::from_le_bytes(mem), 0x8765_4321);
+    }
+
+    #[test]
+    fn test_mov_spl_bpl() {
+        let ip: u64 = 0x1000;
+        let store_spl = [0x40, 0x88, 0x20]; // mov [rax], spl
+        let load_bpl = [0x40, 0x8a, 0x28]; // mov bpl, [rax]
+
+        let mut vmm = MockVmm::new(
+            ip,
+            vec![
+                (Register::RAX, 0x100),
+                (Register::RSP, 0x1122_3344_5566_77ab),
+                (Register::RBP, 0xaabb_ccdd_eeff_0011),
+            ],
+            None,
+        );
+        vmm.emulate_first_insn(0, &store_spl).unwrap();
+        let mut byte = [0u8; 1];
+        vmm.read_memory(0x100, &mut byte).unwrap();
+        assert_eq!(byte[0], 0xab);
+
+        vmm.emulate_first_insn(0, &load_bpl).unwrap();
+        assert_eq!(
+            vmm.cpu_state(0).unwrap().read_reg(Register::RBP).unwrap(),
+            0xaabb_ccdd_eeff_00ab
+        );
+    }
 }
