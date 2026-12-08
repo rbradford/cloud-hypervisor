@@ -20,6 +20,8 @@ use std::os::fd::{FromRawFd, OwnedFd};
 use std::os::unix::io::AsRawFd;
 #[cfg(feature = "sev_snp")]
 use std::process;
+#[cfg(target_arch = "x86_64")]
+use std::slice;
 #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
 use std::sync::Mutex;
 #[cfg(feature = "sev_snp")]
@@ -1912,6 +1914,39 @@ impl KvmVcpu {
     }
 }
 
+#[cfg(target_arch = "x86_64")]
+fn kvm_io_data_mut(
+    fd: &mut VcpuFd,
+    expected_len: usize,
+) -> result::Result<(usize, &mut [u8]), cpu::HypervisorCpuError> {
+    let run = fd.get_kvm_run();
+    let run_start = (run as *mut kvm_bindings::kvm_run).cast::<u8>();
+    // SAFETY: The caller just received VcpuExit::IoIn or VcpuExit::IoOut from
+    // fd.run(), so kvm_run.__bindgen_anon_1.io is the active union variant.
+    let io = unsafe { run.__bindgen_anon_1.io };
+    let size = usize::from(io.size);
+    if !matches!(size, 1 | 2 | 4) {
+        return Err(cpu::HypervisorCpuError::RunVcpu(anyhow!(
+            "Unsupported KVM I/O port access size {size}"
+        )));
+    }
+    let total = (io.count as usize)
+        .checked_mul(size)
+        .filter(|&len| len == expected_len)
+        .ok_or_else(|| {
+            cpu::HypervisorCpuError::RunVcpu(anyhow!(
+                "KVM I/O port buffer length mismatch: count={}, size={size}, expected={expected_len}",
+                io.count,
+            ))
+        })?;
+    // SAFETY: data_offset and total match the KVM_EXIT_IO payload inside the
+    // mmap'd kvm_run page that kvm-ioctls just returned, and its earlier slice
+    // borrow ended before get_kvm_run() was called.
+    let data =
+        unsafe { slice::from_raw_parts_mut(run_start.offset(io.data_offset as isize), total) };
+    Ok((size, data))
+}
+
 /// Implementation of Vcpu trait for KVM
 ///
 /// # Examples
@@ -2409,10 +2444,25 @@ impl cpu::Vcpu for KvmVcpu {
                 #[cfg(target_arch = "x86_64")]
                 VcpuExit::IoIn(addr, data) => {
                     if let Some(vm_ops) = &self.vm_ops {
-                        return vm_ops
-                            .pio_read(addr.into(), data)
-                            .map(|_| cpu::VmExit::Ignore)
-                            .map_err(|e| cpu::HypervisorCpuError::RunVcpu(e.into()));
+                        let data_len = data.len();
+                        if data_len == 0 {
+                            return Ok(cpu::VmExit::Ignore);
+                        }
+                        if data_len == 1 {
+                            return vm_ops
+                                .pio_read(addr.into(), data)
+                                .map(|_| cpu::VmExit::Ignore)
+                                .map_err(|e| cpu::HypervisorCpuError::RunVcpu(e.into()));
+                        }
+
+                        // Drop the slice borrow of self.fd before reading
+                        // kvm_run.io.size to split batched string PIO.
+                        let (size, slice) = kvm_io_data_mut(&mut self.fd, data_len)?;
+                        for chunk in slice.chunks_exact_mut(size) {
+                            vm_ops
+                                .pio_read(addr.into(), chunk)
+                                .map_err(|e| cpu::HypervisorCpuError::RunVcpu(e.into()))?;
+                        }
                     }
 
                     Ok(cpu::VmExit::Ignore)
@@ -2420,10 +2470,23 @@ impl cpu::Vcpu for KvmVcpu {
                 #[cfg(target_arch = "x86_64")]
                 VcpuExit::IoOut(addr, data) => {
                     if let Some(vm_ops) = &self.vm_ops {
-                        return vm_ops
-                            .pio_write(addr.into(), data)
-                            .map(|_| cpu::VmExit::Ignore)
-                            .map_err(|e| cpu::HypervisorCpuError::RunVcpu(e.into()));
+                        let data_len = data.len();
+                        if data_len == 0 {
+                            return Ok(cpu::VmExit::Ignore);
+                        }
+                        if data_len == 1 {
+                            return vm_ops
+                                .pio_write(addr.into(), data)
+                                .map(|_| cpu::VmExit::Ignore)
+                                .map_err(|e| cpu::HypervisorCpuError::RunVcpu(e.into()));
+                        }
+
+                        let (size, slice) = kvm_io_data_mut(&mut self.fd, data_len)?;
+                        for chunk in slice.chunks_exact(size) {
+                            vm_ops
+                                .pio_write(addr.into(), chunk)
+                                .map_err(|e| cpu::HypervisorCpuError::RunVcpu(e.into()))?;
+                        }
                     }
 
                     Ok(cpu::VmExit::Ignore)
@@ -3897,6 +3960,96 @@ mod tests {
         assert!(
             vm.read_msr(msr_index::MSR_IA32_TSC_DEADLINE) <= vm.read_msr(msr_index::MSR_IA32_TSC)
         );
+    }
+
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn test_rep_insb_splits_batched_pio() {
+        use std::sync::atomic::AtomicUsize;
+
+        use super::*;
+
+        #[repr(C, align(4096))]
+        struct Page([u8; 4096]);
+
+        struct BytePortOps(AtomicUsize);
+        impl vm::VmOps for BytePortOps {
+            fn guest_mem_write(&self, _gpa: u64, _buf: &[u8]) -> vm::Result<usize> {
+                Ok(0)
+            }
+            fn guest_mem_read(&self, _gpa: u64, _buf: &mut [u8]) -> vm::Result<usize> {
+                Ok(0)
+            }
+            fn mmio_read(&self, _gpa: u64, _data: &mut [u8]) -> vm::Result<()> {
+                Ok(())
+            }
+            fn mmio_write(&self, _gpa: u64, _data: &[u8]) -> vm::Result<()> {
+                Ok(())
+            }
+            fn pio_read(&self, port: u64, data: &mut [u8]) -> vm::Result<()> {
+                assert_eq!(port, 0x3f8);
+                assert_eq!(data.len(), 1);
+                let n = self.0.fetch_add(1, Ordering::Relaxed);
+                data[0] = 0x11 * (n as u8 + 1);
+                Ok(())
+            }
+            fn pio_write(&self, _port: u64, _data: &[u8]) -> vm::Result<()> {
+                Ok(())
+            }
+        }
+
+        let mut page = Box::new(Page([0u8; 4096]));
+        page.0[..3].copy_from_slice(&[0xf3, 0x6c, 0xf4]); // rep insb then hlt
+
+        let hypervisor = KvmHypervisor::new().unwrap();
+        let vm = hypervisor.create_vm(HypervisorVmConfig::default()).unwrap();
+        // SAFETY: page stays alive and at a fixed heap address until after vm drops.
+        unsafe {
+            vm.create_user_memory_region(
+                0,
+                0,
+                page.0.len(),
+                page.0.as_mut_ptr(),
+                false,
+                false,
+                vm::MemoryVisibility::Shared,
+            )
+            .unwrap();
+        }
+        let ops = Arc::new(BytePortOps(AtomicUsize::new(0)));
+        let mut vcpu = vm
+            .create_vcpu(
+                0,
+                Some(Arc::clone(&ops) as Arc<dyn vm::VmOps>),
+                Default::default(),
+            )
+            .unwrap();
+
+        let mut sregs = vcpu.get_sregs().unwrap();
+        sregs.cs.base = 0;
+        sregs.cs.selector = 0;
+        sregs.es.base = 0;
+        sregs.es.selector = 0;
+        vcpu.set_sregs(&sregs).unwrap();
+
+        let mut regs = vcpu.create_standard_regs();
+        regs.set_rip(0);
+        regs.set_rdx(0x3f8);
+        regs.set_rcx(4);
+        regs.set_rdi(0x100);
+        regs.set_rflags(0x2);
+        vcpu.set_regs(&regs).unwrap();
+
+        loop {
+            match vcpu.run().unwrap() {
+                cpu::VmExit::Ignore => continue,
+                cpu::VmExit::Reset => break, // HLT
+                other => panic!("Unexpected exit: {other:?}"),
+            }
+        }
+
+        assert_eq!(ops.0.load(Ordering::Relaxed), 4);
+        assert_eq!(&page.0[0x100..0x104], &[0x11, 0x22, 0x33, 0x44]);
     }
 
     #[test]
