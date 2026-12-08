@@ -131,13 +131,11 @@ const IDR5_MODEL_FEATURES: u32 = 0;
 
 // CR0 fields
 const CR0_SMMUEN: u32 = 1 << 0;
-const CR0_PRIQEN: u32 = 1 << 1;
 const CR0_EVENTQEN: u32 = 1 << 2;
 const CR0_CMDQEN: u32 = 1 << 3;
 const CR0_ATSCHK: u32 = 1 << 4;
 const CR0_VMW: u32 = 0b111 << 6;
-const CR0_WRITE_MASK: u32 =
-    CR0_SMMUEN | CR0_PRIQEN | CR0_EVENTQEN | CR0_CMDQEN | CR0_ATSCHK | CR0_VMW;
+const CR0_WRITE_MASK: u32 = CR0_SMMUEN | CR0_EVENTQEN | CR0_CMDQEN | CR0_ATSCHK | CR0_VMW;
 
 // CR1 fields
 const CR1_WRITE_MASK: u32 = 0x0000_0fff;
@@ -201,15 +199,13 @@ const STE_SIZE: u64 = 64;
 const STE_WORDS: usize = 8;
 const L1STD_SIZE: u64 = 8;
 const L1STD_SPAN_MASK: u64 = 0x1f;
-const L1STD_L2PTR_MASK: u64 = 0x00ff_ffff_ffff_ffc0;
+const L1STD_L2PTR_MASK: u64 = 0x000f_ffff_ffff_ffc0;
 
 const STE_V: u64 = 1 << 0;
 const STE_CONFIG_SHIFT: u64 = 1;
 const STE_CONFIG_MASK: u64 = 0b111;
 const STE_CONFIG_BYPASS: u8 = 0b100;
 const STE_CONFIG_S1_ONLY: u8 = 0b101;
-const STE_CONFIG_S2_ONLY: u8 = 0b110;
-const STE_CONFIG_NESTED: u8 = 0b111;
 
 // Command opcodes
 const CMD_OPCODE_MASK: u64 = 0xff;
@@ -648,7 +644,11 @@ impl Smmuv3 {
         match offset {
             CR0 => {
                 let previous = self.cr0;
-                self.cr0 = (val as u32) & CR0_WRITE_MASK;
+                let mut mask = CR0_WRITE_MASK;
+                if self.idr0 & IDR0_ATS == 0 {
+                    mask &= !CR0_ATSCHK;
+                }
+                self.cr0 = (val as u32) & mask;
                 self.cr0ack = self.cr0;
 
                 if previous & CR0_CMDQEN == 0 {
@@ -866,7 +866,7 @@ impl Smmuv3 {
                 ..
             }) => self.backend.set_passthrough(sid),
             Some(SteConfig {
-                config: STE_CONFIG_S1_ONLY | STE_CONFIG_S2_ONLY | STE_CONFIG_NESTED,
+                config: STE_CONFIG_S1_ONLY,
                 words,
             }) => self
                 .backend
@@ -1096,7 +1096,7 @@ impl Migratable for Smmuv3 {}
 mod tests {
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::{assert_matches, io};
+    use std::{assert_matches, io, mem};
 
     use vm_allocator::GuestMemory;
     use vm_device::interrupt::{InterruptIndex, InterruptSourceConfig};
@@ -1676,5 +1676,142 @@ mod tests {
             .write_reg(GBPA, u64::from(GBPA_UPDATE | GBPA_ABORT), 4)
             .unwrap();
         assert_eq!(smmuv3.read_reg(GBPA, 4).unwrap(), u64::from(GBPA_ABORT));
+    }
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum StreamAction {
+        Install(u32),
+        Passthrough(u32),
+        Blocking(u32),
+    }
+
+    struct RecordingBackend {
+        actions: Mutex<Vec<StreamAction>>,
+    }
+
+    impl RecordingBackend {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                actions: Mutex::new(Vec::new()),
+            })
+        }
+
+        fn take_actions(&self) -> Vec<StreamAction> {
+            mem::take(&mut *self.actions.lock().unwrap())
+        }
+    }
+
+    impl PhysicalIommu for RecordingBackend {
+        fn hw_info(&self) -> Result<HwInfo, IommuError> {
+            Ok(HwInfo::Smmuv3 {
+                idr: [0; 6],
+                ats_supported: false,
+            })
+        }
+
+        fn install_table_entry(
+            &self,
+            device_id: u32,
+            _entry: TableEntry,
+        ) -> Result<(), IommuError> {
+            self.actions
+                .lock()
+                .unwrap()
+                .push(StreamAction::Install(device_id));
+            Ok(())
+        }
+
+        fn set_passthrough(&self, device_id: u32) -> Result<(), IommuError> {
+            self.actions
+                .lock()
+                .unwrap()
+                .push(StreamAction::Passthrough(device_id));
+            Ok(())
+        }
+
+        fn set_blocking(&self, device_id: u32) -> Result<(), IommuError> {
+            self.actions
+                .lock()
+                .unwrap()
+                .push(StreamAction::Blocking(device_id));
+            Ok(())
+        }
+
+        fn invalidate(&self, _invalidation: Invalidation) -> Result<(), IommuError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn test_cr0_masks_priqen_and_atschk_when_unsupported() {
+        let mut smmuv3 = test_smmuv3();
+        let priqen = 1u32 << 1;
+
+        smmuv3
+            .write_reg(CR0, u64::from(CR0_SMMUEN | priqen | CR0_ATSCHK), 4)
+            .unwrap();
+        assert_eq!(smmuv3.cr0, CR0_SMMUEN);
+        assert_eq!(smmuv3.cr0ack, CR0_SMMUEN);
+
+        smmuv3.idr0 |= IDR0_ATS;
+        smmuv3
+            .write_reg(CR0, u64::from(CR0_SMMUEN | priqen | CR0_ATSCHK), 4)
+            .unwrap();
+        assert_eq!(smmuv3.cr0, CR0_SMMUEN | CR0_ATSCHK);
+        assert_eq!(smmuv3.cr0ack, CR0_SMMUEN | CR0_ATSCHK);
+    }
+
+    #[test]
+    fn test_l2ptr_mask_and_s2_ste_blocking() {
+        let mem = GuestMemory::from_ranges(&[(GuestAddress(0), 0x1_0000)]).unwrap();
+        let l1_base: u64 = 0x2000;
+        let l2_base: u64 = 0x4000;
+        // Set RES0 bits 55:52 in the L1STD L2Ptr alongside valid span=2 (2 entries).
+        mem.memory()
+            .write_obj::<u64>((0xfu64 << 52) | l2_base | 2, GuestAddress(l1_base))
+            .unwrap();
+        // SID 0 is S2 only (0b110) and SID 1 is nested (0b111).
+        mem.memory()
+            .write_obj::<u64>(STE_V | (0b110 << STE_CONFIG_SHIFT), GuestAddress(l2_base))
+            .unwrap();
+        mem.memory()
+            .write_obj::<u64>(
+                STE_V | (0b111 << STE_CONFIG_SHIFT),
+                GuestAddress(l2_base + STE_SIZE),
+            )
+            .unwrap();
+
+        let backend = RecordingBackend::new();
+        let group = || Arc::new(NoopInterrupts) as Arc<dyn InterruptSourceGroup>;
+        let mut smmuv3 = Smmuv3::new(
+            "smmuv3".to_string(),
+            mem,
+            Smmuv3Interrupts {
+                event: group(),
+                gerror: group(),
+                sync: group(),
+                cmdqv_error: None,
+            },
+            Arc::clone(&backend) as Arc<dyn PhysicalIommu>,
+            None,
+            None,
+        );
+        smmuv3.write_reg(STRTAB_BASE, l1_base, 8).unwrap();
+        smmuv3
+            .write_reg(
+                STRTAB_BASE_CFG,
+                u64::from((STRTAB_FMT_2LEVEL << STRTAB_CFG_FMT_SHIFT) | 7),
+                4,
+            )
+            .unwrap();
+        smmuv3.write_reg(CR0, u64::from(CR0_SMMUEN), 4).unwrap();
+
+        assert_eq!(smmuv3.ste_address(0).unwrap(), Some(l2_base));
+        smmuv3.configure_stream(0).unwrap();
+        smmuv3.configure_stream(1).unwrap();
+        assert_eq!(
+            backend.take_actions(),
+            vec![StreamAction::Blocking(0), StreamAction::Blocking(1)]
+        );
     }
 }
