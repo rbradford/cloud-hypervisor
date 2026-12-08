@@ -351,7 +351,6 @@ impl Pl011 {
                 self.handle_debug();
             }
             off => {
-                debug!("PL011: Bad write offset, offset: {off}");
                 return Err(Error::BadWriteOffset(off));
             }
         }
@@ -461,7 +460,12 @@ impl BusDevice for Pl011 {
         if data.len() <= 4 {
             let v = read_le_u32(data);
             if let Err(e) = self.handle_write(offset, v) {
-                warn!("Failed to write to PL011 device: {e}");
+                match e {
+                    Error::BadWriteOffset(_) | Error::DmaNotImplemented => {
+                        debug!("Failed to write to PL011 device: {e}");
+                    }
+                    _ => warn!("Failed to write to PL011 device: {e}"),
+                }
             }
         } else {
             debug!(
