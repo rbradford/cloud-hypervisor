@@ -7,15 +7,14 @@
 // SPDX-License-Identifier: Apache-2.0 AND BSD-3-Clause
 
 use std::collections::HashMap;
-use std::io::Write;
 use std::num::Wrapping;
 use std::sync::atomic::AtomicU8;
 use std::sync::{Arc, Mutex};
-use std::{cmp, io, result, thread};
+use std::{io, result, thread};
 
 use anyhow::anyhow;
 use libc::EFD_NONBLOCK;
-use log::{error, info, warn};
+use log::{debug, error, info, warn};
 use pci::PciBarRegion;
 use seccompiler::SeccompAction;
 use virtio_bindings::virtio_config::VIRTIO_F_ACCESS_PLATFORM;
@@ -94,7 +93,7 @@ pub trait VirtioDevice: Send {
 
     /// Reads this device configuration space at `offset`.
     fn read_config(&self, _offset: u64, _data: &mut [u8]) {
-        warn!(
+        debug!(
             "No readable configuration fields for {}",
             VirtioDeviceType::from(self.device_type())
         );
@@ -102,7 +101,7 @@ pub trait VirtioDevice: Send {
 
     /// Writes to this device configuration space at `offset`.
     fn write_config(&mut self, _offset: u64, _data: &[u8]) {
-        warn!(
+        debug!(
             "No writable configuration fields for {}",
             VirtioDeviceType::from(self.device_type())
         );
@@ -139,11 +138,14 @@ pub trait VirtioDevice: Send {
     }
 
     /// Helper to allow common implementation of read_config
-    fn read_config_from_slice(&self, config: &[u8], offset: u64, mut data: &mut [u8]) {
+    fn read_config_from_slice(&self, config: &[u8], offset: u64, data: &mut [u8]) {
         let config_len = config.len() as u64;
         let data_len = data.len() as u64;
-        if offset + data_len > config_len {
-            error!(
+        let Some(end) = offset
+            .checked_add(data_len)
+            .filter(|end| *end <= config_len)
+        else {
+            debug!(
                 "Out-of-bound access to configuration: config_len = {} offset = {:x} length = {} for {}",
                 config_len,
                 offset,
@@ -151,11 +153,8 @@ pub trait VirtioDevice: Send {
                 self.device_type()
             );
             return;
-        }
-        if let Some(end) = offset.checked_add(data.len() as u64) {
-            data.write_all(&config[offset as usize..cmp::min(end, config_len) as usize])
-                .unwrap();
-        }
+        };
+        data.copy_from_slice(&config[offset as usize..end as usize]);
     }
 
     /// Set the access platform trait to let the device perform address
