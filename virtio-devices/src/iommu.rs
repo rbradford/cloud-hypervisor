@@ -910,14 +910,16 @@ impl IommuMapping {
         }
 
         let old_domain_id = self.endpoint_domain_id(endpoint_id);
-        if let Some(old_domain_id) = old_domain_id.filter(|&old| old != domain_id) {
+        // The backend of an endpoint already attached to the domain holds all
+        // of its mappings.
+        if old_domain_id == Some(domain_id) {
+            return Ok(());
+        }
+        if let Some(old_domain_id) = old_domain_id {
             self.detach_endpoint(endpoint_id, old_domain_id, ext_mapping)?;
         }
 
-        if bypass
-            && old_domain_id != Some(domain_id)
-            && let Some(ext_map) = ext_mapping.get_mut(&endpoint_id)
-        {
+        if bypass && let Some(ext_map) = ext_mapping.get_mut(&endpoint_id) {
             ext_map
                 .map_identity(guest_memory)
                 .map_err(Error::ExternalMapping)?;
@@ -2077,20 +2079,25 @@ mod tests {
 
     #[test]
     fn external_attach_and_detach_failures_report_device_error() {
-        let mut ext_mapping = BTreeMap::from([(
-            0,
-            ExternalMapping {
-                backend: Arc::new(FailingMapping),
-                ranges: BTreeMap::from([(0x1000, 0x1000)]),
-            },
-        )]);
-        // Attaching to domain 0 replays its mappings; moving to domain 1
-        // first unmaps the old domain. Both failures must reach the driver.
-        for domain in [0, 1] {
+        // Attaching endpoint 7 to domain 0 replays its mappings, and moving
+        // endpoint 0 to domain 1 first unmaps the old domain. Both failures
+        // must reach the driver.
+        for (endpoint, domain) in [(7, 0), (0, 1)] {
+            let mut ext_mapping = BTreeMap::from([(
+                endpoint,
+                ExternalMapping {
+                    backend: Arc::new(FailingMapping),
+                    ranges: if endpoint == 0 {
+                        BTreeMap::from([(0x1000, 0x1000)])
+                    } else {
+                        BTreeMap::new()
+                    },
+                },
+            )]);
             let mapping = Arc::new(iommu_mapping(&[(0x1000, 0x4000, 0x1000)]));
             let request = VirtioIommuReqAttach {
                 domain,
-                endpoint: 0,
+                endpoint,
                 ..Default::default()
             };
             let (len, status) =
@@ -2099,12 +2106,39 @@ mod tests {
             assert_eq!(status, VIRTIO_IOMMU_S_DEVERR);
         }
 
+        let mut ext_mapping = BTreeMap::from([(
+            0,
+            ExternalMapping {
+                backend: Arc::new(FailingMapping),
+                ranges: BTreeMap::from([(0x1000, 0x1000)]),
+            },
+        )]);
         let mapping = Arc::new(iommu_mapping(&[(0x1000, 0x4000, 0x1000)]));
         let request = VirtioIommuReqDetach::default();
         let (len, status) =
             process_request(VIRTIO_IOMMU_T_DETACH, request, &mapping, &mut ext_mapping);
         assert_eq!(len.unwrap(), TAIL_LEN);
         assert_eq!(status, VIRTIO_IOMMU_S_DEVERR);
+    }
+
+    #[test]
+    fn attach_to_current_domain_leaves_backend_alone() {
+        // Any backend call would fail, so success shows that none was made.
+        let mut ext_mapping = BTreeMap::from([(
+            0,
+            ExternalMapping {
+                backend: Arc::new(FailingMapping),
+                ranges: BTreeMap::from([(0x1000, 0x1000)]),
+            },
+        )]);
+        let mapping = Arc::new(iommu_mapping(&[(0x1000, 0x4000, 0x1000)]));
+        let request = VirtioIommuReqAttach::default();
+        let (len, status) =
+            process_request(VIRTIO_IOMMU_T_ATTACH, request, &mapping, &mut ext_mapping);
+        assert_eq!(len.unwrap(), TAIL_LEN);
+        assert_eq!(status, VIRTIO_IOMMU_S_OK);
+        assert_eq!(mapping.endpoints.read().unwrap().get(&0), Some(&0));
+        assert_eq!(remaining_iovas(&mapping), vec![0x1000]);
     }
 
     #[test]
