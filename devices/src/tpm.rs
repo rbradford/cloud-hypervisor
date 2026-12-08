@@ -172,6 +172,7 @@ const CRB_CTRL_CMD_LADDR: u32 = 0x5C;
 const CRB_CTRL_CMD_HADDR: u32 = 0x60;
 const CRB_CTRL_RSP_SIZE: u32 = 0x64;
 const CRB_CTRL_RSP_ADDR: u32 = 0x68;
+const CRB_CTRL_RSP_ADDR_HI: u32 = CRB_CTRL_RSP_ADDR + 4;
 const CRB_DATA_BUFFER: u32 = 0x80;
 
 const TPM_CRB_NO_LOCALITY: u32 = 0xff;
@@ -243,6 +244,11 @@ fn read_reg_value(value: u32, offset: u32) -> u32 {
     let byte_offset = (offset & 0x3) as usize;
 
     value >> (byte_offset * 8)
+}
+
+fn read_ctrl_rsp_addr(regs: &[u32; TPM_CRB_R_MAX]) -> u64 {
+    u64::from(regs[CRB_CTRL_RSP_ADDR as usize])
+        | (u64::from(regs[CRB_CTRL_RSP_ADDR_HI as usize]) << 32)
 }
 
 #[cfg(test)]
@@ -467,7 +473,9 @@ impl BusDevice for Tpm {
             offset &= 0xff;
             let reg_offset = offset & !0x3;
 
-            if data.len() <= 4 && (reg_offset as usize) < TPM_CRB_R_MAX {
+            if offset == CRB_CTRL_RSP_ADDR && read_len == 8 {
+                data.copy_from_slice(&read_ctrl_rsp_addr(&self.regs).to_le_bytes());
+            } else if read_len <= 4 && (reg_offset as usize) < TPM_CRB_R_MAX {
                 let mut val = self.regs[reg_offset as usize];
 
                 // Per the TCG PC Client Platform TPM Profile (PTP) spec, bit 0
@@ -478,7 +486,7 @@ impl BusDevice for Tpm {
                 }
                 val = read_reg_value(val, offset);
 
-                data.clone_from_slice(val.to_ne_bytes()[0..read_len].as_ref());
+                data.copy_from_slice(&val.to_le_bytes()[..read_len]);
             } else {
                 error!(
                     "Invalid tpm read: offset {:#X}, data length {:?}",
@@ -735,6 +743,17 @@ mod tests {
         assert_eq!(read_reg(&regs, CRB_CTRL_CMD_SIZE_REG + 1) as u8, 0x56);
         assert_eq!(read_reg(&regs, CRB_CTRL_CMD_SIZE_REG + 2) as u16, 0x1234);
         assert_eq!(read_reg_value(0x1, CRB_LOC_STATE + 1) as u8, 0);
+    }
+
+    #[test]
+    fn test_read_ctrl_rsp_addr_wide_and_narrow() {
+        let mut regs: [u32; TPM_CRB_R_MAX] = [0; TPM_CRB_R_MAX];
+        regs[CRB_CTRL_RSP_ADDR as usize] = 0xfed4_0080;
+        regs[CRB_CTRL_RSP_ADDR_HI as usize] = 0x0000_0001;
+
+        assert_eq!(read_ctrl_rsp_addr(&regs), 0x0000_0001_fed4_0080);
+        assert_eq!(read_reg(&regs, CRB_CTRL_RSP_ADDR), 0xfed4_0080);
+        assert_eq!(read_reg(&regs, CRB_CTRL_RSP_ADDR_HI), 0x0000_0001);
     }
 
     #[test]
