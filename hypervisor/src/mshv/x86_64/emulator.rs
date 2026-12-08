@@ -129,7 +129,7 @@ impl MshvEmulatorContext<'_> {
         self.r(gva, &mut data[..len], flags)?;
 
         if len < data.len() {
-            self.r(gva + len as u64, &mut data[len..], flags)?;
+            self.r(gva.wrapping_add(len as u64), &mut data[len..], flags)?;
         }
 
         Ok(())
@@ -221,7 +221,7 @@ impl PlatformEmulator for MshvEmulatorContext<'_> {
         self.w(gva, &data[..len])?;
 
         if len < data.len() {
-            self.w(gva + len as u64, &data[len..])?;
+            self.w(gva.wrapping_add(len as u64), &data[len..])?;
         }
 
         Ok(())
@@ -314,6 +314,8 @@ mod tests {
         assert_eq!(first_page_len(0x1ff8, 8), 8);
         assert_eq!(first_page_len(0x1ff8, 16), 8);
         assert_eq!(first_page_len(0x1fff, 2), 1);
+        assert_eq!(first_page_len(u64::MAX, 2), 1);
+        assert_eq!(first_page_len(u64::MAX - 7, 16), 8);
     }
 
     #[test]
