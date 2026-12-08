@@ -831,6 +831,10 @@ struct VcpuAck {
 }
 
 impl VcpuAck {
+    fn get(&self) -> bool {
+        *self.value.lock().unwrap()
+    }
+
     fn set(&self, value: bool) {
         *self.value.lock().unwrap() = value;
         self.changed.notify_all();
@@ -935,6 +939,39 @@ impl VcpuState {
             handle.thread().unpark();
         }
     }
+}
+
+/// Blocks until the vCPU thread has acknowledged a signal without holding
+/// `vcpu_states` while waiting. Retries every 10ms and times out after 1000ms.
+fn wait_for_vcpu_signal(vcpu_states: &Mutex<Vec<VcpuState>>, cpu_id: usize) -> Result<()> {
+    for attempt in 1..=100 {
+        let ack = {
+            let states = vcpu_states.lock().unwrap();
+            let Some(state) = states.get(cpu_id) else {
+                return Ok(());
+            };
+            if !state.active() {
+                return Ok(());
+            }
+            Arc::clone(&state.vcpu_run_interrupted)
+        };
+        if ack.wait_timeout(true, time::Duration::from_millis(10)) {
+            return Ok(());
+        }
+        if attempt < 100 {
+            let ms = attempt * 10;
+            let states = vcpu_states.lock().unwrap();
+            let Some(state) = states.get(cpu_id) else {
+                return Ok(());
+            };
+            if !state.active() {
+                return Ok(());
+            }
+            warn!("vCPU thread did not respond in {ms}ms to signal - retrying");
+            state.signal_thread();
+        }
+    }
+    Err(Error::SignalAcknowledgeTimeout)
 }
 
 impl CpuManager {
@@ -3444,17 +3481,47 @@ impl AcpiCpuHotplugController {
     /// Removes a vCPU from the guest.
     ///
     /// The corresponding vCPU thread will be gracefully stopped and joined.
-    fn remove_vcpu(cpu_id: u32, state: &mut VcpuState) -> Result<()> {
-        info!("Removing vCPU: cpu_id = {cpu_id}");
-        state.kill.store(true, Ordering::SeqCst);
-        state.signal_thread();
-        state.wait_until_signal_acknowledged()?;
-        state.join_thread()?;
-        state.handle = None;
+    fn remove_vcpu(&self, cpu_id: u32) -> Result<()> {
+        let cpu_idx = usize::try_from(cpu_id).unwrap();
+        {
+            let vcpu_states = self.vcpu_states.lock().unwrap();
+            let state = &vcpu_states[cpu_idx];
+            if state
+                .handle
+                .as_ref()
+                .is_some_and(|h| h.thread().id() == thread::current().id())
+            {
+                debug!("Ignoring guest request for vCPU {cpu_id} to eject itself");
+                return Ok(());
+            }
 
-        // Once the thread has exited, clear the "kill" so that it can reused
-        state.kill.store(false, Ordering::SeqCst);
-        state.pending_removal.store(false, Ordering::SeqCst);
+            info!("Removing vCPU: cpu_id = {cpu_id}");
+            state.kill.store(true, Ordering::SeqCst);
+            state.signal_thread();
+        }
+
+        if let Err(e) = wait_for_vcpu_signal(&self.vcpu_states, cpu_idx)
+            && let Some(state) = self.vcpu_states.lock().unwrap().get(cpu_idx)
+            && !state.vcpu_run_interrupted.get()
+        {
+            state.kill.store(false, Ordering::SeqCst);
+            return Err(e);
+        }
+
+        let handle = {
+            let mut vcpu_states = self.vcpu_states.lock().unwrap();
+            let Some(state) = vcpu_states.get_mut(cpu_idx) else {
+                return Ok(());
+            };
+            // Clear kill and pending_removal alongside taking handle so the
+            // slot cannot be observed half-removed once the lock is dropped.
+            state.kill.store(false, Ordering::SeqCst);
+            state.pending_removal.store(false, Ordering::SeqCst);
+            state.handle.take()
+        };
+        if let Some(handle) = handle {
+            handle.join().map_err(Error::ThreadCleanup)?;
+        }
 
         Ok(())
     }
@@ -3546,39 +3613,40 @@ impl BusDevice for AcpiCpuHotplugController {
                     return None;
                 }
                 if self.selected_cpu < self.max_vcpus {
-                    // This structure is not shared with the vCPU thread, therefore, holding the
-                    // lock for the entire function doesn't cause any deadlock.
-                    let mut vcpu_states = self.vcpu_states.lock().unwrap();
-                    let state = &mut vcpu_states[usize::try_from(self.selected_cpu).unwrap()];
-                    // These flags are mutually exclusively written by the AML code
-                    if (data[0] & (1 << Self::CPU_INSERTING_FLAG) == 1 << Self::CPU_INSERTING_FLAG)
-                        && state.inserting
+                    let mut eject_cpu = false;
                     {
-                        state.inserting = false;
-                    } else if (data[0] & (1 << Self::CPU_REMOVING_FLAG)
-                        == 1 << Self::CPU_REMOVING_FLAG)
-                        && state.removing
-                    {
-                        state.removing = false;
-                    } else if data[0] & (1 << Self::CPU_EJECT_FLAG) == 1 << Self::CPU_EJECT_FLAG {
-                        // Only allow the guest to eject vCPUs we expect to be ejected (also deny boot
-                        // vcpu).
-                        if self.selected_cpu == 0 {
-                            debug!("Ignoring guest request to eject the boot vCPU (CPU 0)");
-                        } else if state.pending_removal.load(Ordering::SeqCst) {
-                            if let Err(e) = Self::remove_vcpu(self.selected_cpu, state) {
-                                error!(
-                                    "Error removing vCPU: {}",
-                                    flatten_error_chain_to_string(&e)
+                        let mut vcpu_states = self.vcpu_states.lock().unwrap();
+                        let state = &mut vcpu_states[usize::try_from(self.selected_cpu).unwrap()];
+                        // These flags are mutually exclusively written by the AML code
+                        if (data[0] & (1 << Self::CPU_INSERTING_FLAG)
+                            == 1 << Self::CPU_INSERTING_FLAG)
+                            && state.inserting
+                        {
+                            state.inserting = false;
+                        } else if (data[0] & (1 << Self::CPU_REMOVING_FLAG)
+                            == 1 << Self::CPU_REMOVING_FLAG)
+                            && state.removing
+                        {
+                            state.removing = false;
+                        } else if data[0] & (1 << Self::CPU_EJECT_FLAG) == 1 << Self::CPU_EJECT_FLAG
+                        {
+                            // Only allow the guest to eject vCPUs we expect to be ejected (also
+                            // deny boot vcpu).
+                            if self.selected_cpu == 0 {
+                                debug!("Ignoring guest request to eject the boot vCPU (CPU 0)");
+                            } else if state.pending_removal.load(Ordering::SeqCst) {
+                                eject_cpu = true;
+                            } else {
+                                debug!(
+                                    "Ignoring guest request to eject vCPU {} not marked for \
+                                     removal by the VMM",
+                                    self.selected_cpu
                                 );
                             }
-                        } else {
-                            debug!(
-                                "Ignoring guest request to eject vCPU {} not marked for \
-                                 removal by the VMM",
-                                self.selected_cpu
-                            );
                         }
+                    }
+                    if eject_cpu && let Err(e) = self.remove_vcpu(self.selected_cpu) {
+                        error!("Error removing vCPU: {}", flatten_error_chain_to_string(&e));
                     }
                 } else {
                     debug!("Out of range vCPU id: {}", self.selected_cpu);
