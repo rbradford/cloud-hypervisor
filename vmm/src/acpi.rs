@@ -348,6 +348,8 @@ fn create_facp_table(
         }
 
         if let Some(address) = device_manager.acpi_platform_addresses().pm_timer_address {
+            // PM_TMR_LEN
+            facp.write(91, 4u8);
             // X_PM_TMR_BLK
             facp.write(208, address);
         }
