@@ -20,6 +20,7 @@ use thiserror::Error;
 use vm_allocator::GuestMemory;
 use vm_allocator::page_size::get_page_size;
 use vm_device::Resource;
+use vm_memory::bitmap::Bitmap;
 use vm_memory::{
     Bytes, GuestAddress, GuestAddressSpace, GuestMemoryBackend, GuestMemoryError,
     GuestMemoryRegion, VolatileMemory,
@@ -468,7 +469,13 @@ impl PvmemcontrolDevice {
 
     /// f is called with the host address of `range_base` and only when
     /// [`range_base`, `range_base` + `range_len`) is present in the guest
-    fn operate_on_memory_range<F>(&self, addr: u64, length: u64, f: F) -> result::Result<(), Error>
+    fn operate_on_memory_range<F>(
+        &self,
+        addr: u64,
+        length: u64,
+        mark_dirty: bool,
+        f: F,
+    ) -> result::Result<(), Error>
     where
         F: FnOnce(*mut libc::c_void, usize) -> libc::c_int,
     {
@@ -486,6 +493,9 @@ impl PvmemcontrolDevice {
         let res = f(slice.ptr_guard_mut().as_ptr().cast(), slice.len());
         if res != 0 {
             return Err(Error::LibcFail(io::Error::last_os_error()));
+        }
+        if mark_dirty {
+            slice.bitmap().mark_dirty(0, slice.len());
         }
         Ok(())
     }
@@ -525,11 +535,17 @@ impl PvmemcontrolDevice {
                 if res != 0 {
                     return Err(Error::LibcFail(io::Error::last_os_error()));
                 }
+                region.bitmap().mark_dirty(offset as usize, range_len);
             }
         }
 
+        let mark_dirty = matches!(
+            advice,
+            libc::MADV_DONTNEED | libc::MADV_DONTNEED_LOCKED | libc::MADV_REMOVE
+        );
+
         // SAFETY: [`base`, `base` + `len`) is guest memory
-        self.operate_on_memory_range(addr, length, |base, len| unsafe {
+        self.operate_on_memory_range(addr, length, mark_dirty, |base, len| unsafe {
             libc::madvise(base, len, advice)
         })
     }
@@ -565,14 +581,14 @@ impl PvmemcontrolDevice {
 
     fn mlock(&self, addr: u64, length: u64, on_fault: bool) -> result::Result<(), Error> {
         // SAFETY: [`base`, `base` + `len`) is guest memory
-        self.operate_on_memory_range(addr, length, |base, len| unsafe {
+        self.operate_on_memory_range(addr, length, false, |base, len| unsafe {
             libc::mlock2(base, len, if on_fault { libc::MLOCK_ONFAULT } else { 0 })
         })
     }
 
     fn munlock(&self, addr: u64, length: u64) -> result::Result<(), Error> {
         // SAFETY: [`base`, `base` + `len`) is guest memory
-        self.operate_on_memory_range(addr, length, |base, len| unsafe {
+        self.operate_on_memory_range(addr, length, false, |base, len| unsafe {
             libc::munlock(base, len)
         })
     }
@@ -584,7 +600,7 @@ impl PvmemcontrolDevice {
         protection: libc::c_int,
     ) -> result::Result<(), Error> {
         // SAFETY: [`base`, `base` + `len`) is guest memory
-        self.operate_on_memory_range(addr, length, |base, len| unsafe {
+        self.operate_on_memory_range(addr, length, false, |base, len| unsafe {
             libc::mprotect(base, len, protection)
         })
     }
@@ -599,7 +615,7 @@ impl PvmemcontrolDevice {
         debug!("addr {addr:X} length {length} name {name:?}");
 
         // SAFETY: [`base`, `base` + `len`) is guest memory
-        self.operate_on_memory_range(addr, length, |base, len| unsafe {
+        self.operate_on_memory_range(addr, length, false, |base, len| unsafe {
             libc::prctl(
                 libc::PR_SET_VMA,
                 libc::PR_SET_VMA_ANON_NAME,
@@ -1020,5 +1036,39 @@ mod tests {
             PvmemcontrolTransportCommand::Error
         ));
         assert!(matches!(dev.state, PvmemcontrolState::Broken));
+    }
+
+    #[test]
+    fn discard_madvise_marks_bitmap_dirty() {
+        let page_size = get_page_size() as usize;
+        let region_size = 4 * page_size;
+
+        let file = TempFile::new().unwrap().into_file();
+        file.set_len(region_size as u64).unwrap();
+        let mem = GuestMemory::from_ranges_with_files([(
+            GuestAddress(0),
+            region_size,
+            Some(FileOffset::new(file, 0)),
+        )])
+        .unwrap();
+        let dev = PvmemcontrolDevice::new("test".to_string(), 0.into(), mem.clone());
+
+        for (page, code) in [
+            (0usize, FunctionCode::Dontneed),
+            (1usize, FunctionCode::DontneedLocked),
+            (2usize, FunctionCode::Remove),
+        ] {
+            let addr = (page * page_size) as u64;
+            dev.process_request(code, addr, page_size as u64, 0)
+                .unwrap();
+            let guard = mem.memory();
+            let region = guard.find_region(GuestAddress(addr)).unwrap();
+            assert!(region.bitmap().dirty_at(page * page_size));
+        }
+
+        // Page 3 was untouched and stays clean.
+        let guard = mem.memory();
+        let region = guard.find_region(GuestAddress(0)).unwrap();
+        assert!(!region.bitmap().dirty_at(3 * page_size));
     }
 }
