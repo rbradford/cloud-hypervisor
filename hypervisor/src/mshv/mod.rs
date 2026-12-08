@@ -444,6 +444,19 @@ unsafe impl Send for Ghcb {}
 // functionally not used anyway
 unsafe impl Sync for Ghcb {}
 
+#[cfg(feature = "sev_snp")]
+impl Drop for Ghcb {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: self.0 was returned by libc::mmap with length HV_PAGE_SIZE
+            // in MshvVm::create_vcpu and is unmapped once when Ghcb is dropped.
+            unsafe {
+                libc::munmap(self.0.cast(), HV_PAGE_SIZE);
+            }
+        }
+    }
+}
+
 /// Vcpu struct for Microsoft Hypervisor
 pub struct MshvVcpu {
     fd: VcpuFd,
