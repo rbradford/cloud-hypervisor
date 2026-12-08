@@ -2863,8 +2863,25 @@ impl Pausable for CpuManager {
         // Tell the vCPUs to pause themselves next time they exit
         self.vcpus_pause_signalled.store(true, Ordering::SeqCst);
 
-        self.signal_vcpus(|s| s.paused || s.exited)
-            .map_err(|e| MigratableError::Pause(anyhow!("Error signalling vCPUs: {e}")))?;
+        if let Err(e) = self.signal_vcpus(|s| s.paused || s.exited) {
+            self.vcpus_pause_signalled.store(false, Ordering::SeqCst);
+            let acks: Vec<_> = self
+                .vcpu_states
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|state| {
+                    state.unpark_thread();
+                    Arc::clone(&state.ack)
+                })
+                .collect();
+            for ack in acks {
+                ack.wait(|s| !s.paused || s.exited);
+            }
+            return Err(MigratableError::Pause(anyhow!(
+                "Error signalling vCPUs: {e}"
+            )));
+        }
 
         Ok(())
     }
