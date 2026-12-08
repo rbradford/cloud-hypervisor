@@ -256,7 +256,7 @@ impl Ioapic {
                 if val == 0 {
                     // Windows writes zero here (see #1791)
                 } else {
-                    error!(
+                    debug!(
                         "IOAPIC: invalid write to version register (0x{:x}): 0x{:x}",
                         self.reg_sel, val
                     );
