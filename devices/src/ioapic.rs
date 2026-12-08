@@ -10,7 +10,7 @@
 // See https://pdos.csail.mit.edu/6.828/2016/readings/ia32/ioapic.pdf for a specification.
 
 use std::sync::{Arc, Barrier};
-use std::{io, result};
+use std::{io, mem, result};
 
 use log::{debug, error, trace};
 use serde::{Deserialize, Serialize};
@@ -131,6 +131,7 @@ pub struct Ioapic {
     reg_sel: u32,
     reg_entries: [RedirectionTableEntry; NUM_IOAPIC_PINS],
     used_entries: [bool; NUM_IOAPIC_PINS],
+    level_pending: [bool; NUM_IOAPIC_PINS],
     apic_address: GuestAddress,
     interrupt_source_group: Arc<dyn InterruptSourceGroup>,
 }
@@ -141,6 +142,8 @@ pub struct IoapicState {
     reg_sel: u32,
     reg_entries: [RedirectionTableEntry; NUM_IOAPIC_PINS],
     used_entries: [bool; NUM_IOAPIC_PINS],
+    #[serde(default)]
+    level_pending: [bool; NUM_IOAPIC_PINS],
     apic_address: u64,
 }
 
@@ -200,24 +203,26 @@ impl Ioapic {
             })
             .map_err(Error::CreateInterruptSourceGroup)?;
 
-        let (id_reg, reg_sel, reg_entries, used_entries, apic_address) = if let Some(state) = &state
-        {
-            (
-                state.id_reg,
-                state.reg_sel & 0xff,
-                state.reg_entries,
-                state.used_entries,
-                GuestAddress(state.apic_address),
-            )
-        } else {
-            (
-                0,
-                0,
-                [0x10000; NUM_IOAPIC_PINS],
-                [false; NUM_IOAPIC_PINS],
-                apic_address,
-            )
-        };
+        let (id_reg, reg_sel, reg_entries, used_entries, level_pending, apic_address) =
+            if let Some(state) = &state {
+                (
+                    state.id_reg,
+                    state.reg_sel & 0xff,
+                    state.reg_entries,
+                    state.used_entries,
+                    state.level_pending,
+                    GuestAddress(state.apic_address),
+                )
+            } else {
+                (
+                    0,
+                    0,
+                    [0x10000; NUM_IOAPIC_PINS],
+                    [false; NUM_IOAPIC_PINS],
+                    [false; NUM_IOAPIC_PINS],
+                    apic_address,
+                )
+            };
 
         // The IOAPIC is created with entries already masked. The guest will be
         // in charge of unmasking them if/when necessary.
@@ -227,6 +232,7 @@ impl Ioapic {
             reg_sel,
             reg_entries,
             used_entries,
+            level_pending,
             apic_address,
             interrupt_source_group,
         };
@@ -280,12 +286,23 @@ impl Ioapic {
                     self.reg_entries[index] |= u64::from(val) & 0xffff_afff;
                     if trigger_mode(self.reg_entries[index]) == TriggerMode::Edge as u8 {
                         set_remote_irr(&mut self.reg_entries[index], 0);
+                        self.level_pending[index] = false;
                     }
                 }
                 // The entry must be updated through the interrupt source
                 // group.
                 if let Err(e) = self.update_entry(index, true) {
                     error!("Failed updating IOAPIC entry: {e}");
+                } else {
+                    let entry = self.reg_entries[index];
+                    if trigger_mode(entry) == TriggerMode::Level as u8
+                        && interrupt_mask(entry) == 0
+                        && remote_irr(entry) == 0
+                        && mem::take(&mut self.level_pending[index])
+                        && let Err(e) = self.service_irq(index)
+                    {
+                        error!("Failed redelivering IOAPIC pin {index}: {e}");
+                    }
                 }
                 // Store the information this IRQ is now being used.
                 self.used_entries[index] = true;
@@ -331,6 +348,7 @@ impl Ioapic {
             reg_sel: self.reg_sel,
             reg_entries: self.reg_entries,
             used_entries: self.used_entries,
+            level_pending: self.level_pending,
             apic_address: self.apic_address.0,
         }
     }
@@ -398,10 +416,16 @@ impl InterruptController for Ioapic {
     // The ioapic must be informed about EOIs in order to deassert interrupts
     // already sent.
     fn end_of_interrupt(&mut self, vec: u8) {
-        for entry in &mut self.reg_entries {
-            // Clear Remote IRR bit
-            if vector(*entry) == vec && trigger_mode(*entry) == 1 {
-                set_remote_irr(entry, 0);
+        for i in 0..NUM_IOAPIC_PINS {
+            let entry = self.reg_entries[i];
+            if vector(entry) == vec && trigger_mode(entry) == TriggerMode::Level as u8 {
+                set_remote_irr(&mut self.reg_entries[i], 0);
+                if interrupt_mask(entry) == 0
+                    && mem::take(&mut self.level_pending[i])
+                    && let Err(e) = self.service_irq(i)
+                {
+                    error!("Failed redelivering IOAPIC pin {i}: {e}");
+                }
             }
         }
     }
@@ -409,7 +433,12 @@ impl InterruptController for Ioapic {
     // This should be called anytime an interrupt needs to be injected into the
     // running guest.
     fn service_irq(&mut self, irq: usize) -> Result<()> {
-        let entry = &mut self.reg_entries[irq];
+        let entry = self.reg_entries[irq];
+        let level = trigger_mode(entry) == TriggerMode::Level as u8;
+        if level && (interrupt_mask(entry) == 1 || remote_irr(entry) == 1) {
+            self.level_pending[irq] = true;
+            return Ok(());
+        }
 
         self.interrupt_source_group
             .trigger(irq as InterruptIndex)
@@ -418,11 +447,11 @@ impl InterruptController for Ioapic {
 
         // If trigger mode is level sensitive, set the Remote IRR bit.
         // It will be cleared when the EOI is received.
-        if trigger_mode(*entry) == 1 {
-            set_remote_irr(entry, 1);
+        if level {
+            set_remote_irr(&mut self.reg_entries[irq], 1);
         }
         // Clear the Delivery Status bit
-        set_delivery_status(entry, 0);
+        set_delivery_status(&mut self.reg_entries[irq], 0);
 
         Ok(())
     }
