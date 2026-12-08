@@ -915,8 +915,11 @@ impl IommuMapping {
         if old_domain_id == Some(domain_id) {
             return Ok(());
         }
-        if let Some(old_domain_id) = old_domain_id {
-            self.detach_endpoint(endpoint_id, old_domain_id, ext_mapping)?;
+
+        // Remove the mappings of the old domain from the backend while the
+        // endpoint is still attached to it.
+        if let Some(ext_map) = ext_mapping.get_mut(&endpoint_id) {
+            ext_map.unmap_all().map_err(Error::ExternalUnmapping)?;
         }
 
         if bypass && let Some(ext_map) = ext_mapping.get_mut(&endpoint_id) {
@@ -958,7 +961,15 @@ impl IommuMapping {
             .or_insert_with(|| Domain::new(BTreeMap::new(), bypass))
             .endpoint_ids
             .insert(endpoint_id);
-        endpoints.insert(endpoint_id, domain_id);
+        let old_domain_id = endpoints.insert(endpoint_id, domain_id);
+        if let Some(old_domain_id) = old_domain_id.filter(|&old| old != domain_id)
+            && let Some(domain) = domains.get_mut(&old_domain_id)
+        {
+            domain.endpoint_ids.remove(&endpoint_id);
+            if domain.endpoint_ids.is_empty() {
+                domains.remove(&old_domain_id);
+            }
+        }
         Ok(())
     }
 
@@ -971,6 +982,11 @@ impl IommuMapping {
         if let Some(ext_map) = ext_mapping.get_mut(&endpoint_id) {
             ext_map.unmap_all().map_err(Error::ExternalUnmapping)?;
         }
+        self.remove_endpoint_from_domain(endpoint_id, domain_id);
+        Ok(())
+    }
+
+    fn remove_endpoint_from_domain(&self, endpoint_id: EndpointId, domain_id: DomainId) {
         let mut endpoints = self.endpoints.write().unwrap();
         let mut domains = self.domains.write().unwrap();
         endpoints.remove(&endpoint_id);
@@ -980,7 +996,6 @@ impl IommuMapping {
                 domains.remove(&domain_id);
             }
         }
-        Ok(())
     }
 
     fn is_endpoint_in_bypass_domain(&self, endpoint_id: EndpointId) -> bool {
