@@ -270,23 +270,28 @@ impl VirtioDevice for Blk {
             return;
         }
 
-        if let Some(vu) = &self.vu_common.vu {
-            let mut vu = vu.lock().unwrap();
-            let result = vu
-                .socket_handle()
-                .set_config(offset as u32, VhostUserConfigFlags::empty(), data)
-                .map_err(Error::VhostUserSetConfig);
-            self.config.lock().unwrap().writeback = data[0];
+        let Some(vu) = &self.vu_common.vu else {
+            error!(
+                "Missing vhost-user handle for socket {}",
+                self.vu_common.socket_path
+            );
+            return;
+        };
 
-            if let Err(e) = result {
+        let mut vu = vu.lock().unwrap();
+        match vu
+            .socket_handle()
+            .set_config(offset as u32, VhostUserConfigFlags::empty(), data)
+            .map_err(Error::VhostUserSetConfig)
+        {
+            Ok(()) => self.config.lock().unwrap().writeback = data[0],
+            Err(e) => {
                 error!(
                     "Failed setting vhost-user-blk configuration for socket {} at offset 0x{offset:x} with length {}: {e}",
                     self.vu_common.socket_path,
                     data.len()
                 );
             }
-        } else {
-            self.config.lock().unwrap().writeback = data[0];
         }
     }
 
@@ -419,5 +424,123 @@ impl Migratable for Blk {
 
     fn notify_completed_migration(&mut self) -> result::Result<(), MigratableError> {
         self.vu_common.notify_completed_migration()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::io::{Read, Write};
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::thread;
+
+    use vhost::vhost_user::message::{FrontendReq, VhostUserHeaderFlag, VhostUserVirtioFeatures};
+    use vmm_sys_util::tempdir::TempDir;
+
+    use super::*;
+
+    fn read_req(stream: &mut UnixStream, expected: FrontendReq) -> Vec<u8> {
+        let mut header = [0u8; 12];
+        stream.read_exact(&mut header).unwrap();
+        assert_eq!(
+            u32::from_ne_bytes(*header[0..4].as_array().unwrap()),
+            u32::from(expected)
+        );
+        let size = u32::from_ne_bytes(*header[8..12].as_array().unwrap()) as usize;
+        let mut payload = vec![0; size];
+        stream.read_exact(&mut payload).unwrap();
+        payload
+    }
+
+    fn write_u64_reply(stream: &mut UnixStream, req: FrontendReq, value: u64) {
+        let mut reply = Vec::with_capacity(20);
+        reply.extend_from_slice(&u32::from(req).to_ne_bytes());
+        reply.extend_from_slice(&(VhostUserHeaderFlag::REPLY.bits() | 1).to_ne_bytes());
+        reply.extend_from_slice(&8u32.to_ne_bytes());
+        reply.extend_from_slice(&value.to_ne_bytes());
+        stream.write_all(&reply).unwrap();
+    }
+
+    #[test]
+    fn write_config_updates_writeback_only_on_set_config_success() {
+        let temp_dir = TempDir::new_with_prefix("/tmp/vhost-user-blk-").unwrap();
+        let socket_path = temp_dir.as_path().join("backend.sock");
+        let listener = UnixListener::bind(&socket_path).unwrap();
+        let features =
+            (1u64 << VIRTIO_BLK_F_CONFIG_WCE) | VhostUserVirtioFeatures::PROTOCOL_FEATURES.bits();
+        let proto =
+            (VhostUserProtocolFeatures::CONFIG | VhostUserProtocolFeatures::REPLY_ACK).bits();
+
+        let backend = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            assert!(read_req(&mut stream, FrontendReq::SET_OWNER).is_empty());
+            assert!(read_req(&mut stream, FrontendReq::GET_FEATURES).is_empty());
+            write_u64_reply(&mut stream, FrontendReq::GET_FEATURES, features);
+            assert!(read_req(&mut stream, FrontendReq::GET_PROTOCOL_FEATURES).is_empty());
+            write_u64_reply(&mut stream, FrontendReq::GET_PROTOCOL_FEATURES, proto);
+            assert_eq!(
+                read_req(&mut stream, FrontendReq::SET_PROTOCOL_FEATURES),
+                proto.to_ne_bytes()
+            );
+
+            // Initial GET_CONFIG returns writeback = 1.
+            let get_cfg = read_req(&mut stream, FrontendReq::GET_CONFIG);
+            let mut initial = VirtioBlockConfig {
+                writeback: 1,
+                ..Default::default()
+            };
+            initial.num_queues = 1;
+            let cfg_bytes = initial.as_bytes();
+            let mut reply = Vec::with_capacity(12 + 12 + cfg_bytes.len());
+            reply.extend_from_slice(&u32::from(FrontendReq::GET_CONFIG).to_ne_bytes());
+            reply.extend_from_slice(&(VhostUserHeaderFlag::REPLY.bits() | 1).to_ne_bytes());
+            reply.extend_from_slice(&((12 + cfg_bytes.len()) as u32).to_ne_bytes());
+            reply.extend_from_slice(&get_cfg[..12]);
+            reply.extend_from_slice(cfg_bytes);
+            stream.write_all(&reply).unwrap();
+
+            // First SET_CONFIG fails via REPLY_ACK.
+            let _ = read_req(&mut stream, FrontendReq::SET_CONFIG);
+            write_u64_reply(&mut stream, FrontendReq::SET_CONFIG, 1);
+
+            // Second SET_CONFIG succeeds.
+            let _ = read_req(&mut stream, FrontendReq::SET_CONFIG);
+            write_u64_reply(&mut stream, FrontendReq::SET_CONFIG, 0);
+        });
+
+        let mut blk = Blk::new(
+            "blk0".to_string(),
+            VhostUserConfig {
+                socket: socket_path.to_str().unwrap().to_string(),
+                num_queues: 1,
+                queue_size: 128,
+            },
+            SeccompAction::Allow,
+            EventFd::new(libc::EFD_NONBLOCK).unwrap(),
+            false,
+            None,
+            None,
+        )
+        .unwrap();
+
+        let writeback_offset = offset_of!(VirtioBlockConfig, writeback) as u64;
+        let mut wb = [0u8; 1];
+
+        blk.read_config(writeback_offset, &mut wb);
+        assert_eq!(wb[0], 1);
+
+        blk.write_config(writeback_offset, &[0]);
+        blk.read_config(writeback_offset, &mut wb);
+        assert_eq!(wb[0], 1);
+
+        blk.write_config(writeback_offset, &[0]);
+        blk.read_config(writeback_offset, &mut wb);
+        assert_eq!(wb[0], 0);
+
+        blk.vu_common.vu = None;
+        blk.write_config(writeback_offset, &[1]);
+        blk.read_config(writeback_offset, &mut wb);
+        assert_eq!(wb[0], 0);
+
+        backend.join().unwrap();
     }
 }
