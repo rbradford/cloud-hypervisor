@@ -24,6 +24,8 @@ const DATA_OFFSET: u64 = 0x1;
 const DATA_LEN: usize = 128;
 const RTC_REG_B: usize = 0x0b;
 const RTC_REG_B_24H: u8 = 0x02;
+const RTC_REG_C: usize = 0x0c;
+const RTC_REG_D: usize = 0x0d;
 pub const CMOS_SNAPSHOT_ID: &str = "__cmos";
 
 #[derive(Serialize, Deserialize)]
@@ -124,11 +126,11 @@ impl BusDevice for Cmos {
                     }
                 } else {
                     let reg = (self.index & INDEX_MASK) as usize;
-                    self.data[reg] = if reg == RTC_REG_B {
-                        RTC_REG_B_24H
-                    } else {
-                        data[0]
-                    };
+                    match reg {
+                        RTC_REG_B => self.data[reg] = RTC_REG_B_24H,
+                        RTC_REG_C | RTC_REG_D => {}
+                        _ => self.data[reg] = data[0],
+                    }
                 }
             }
             o => debug!("bad write offset on CMOS device: {o}"),
@@ -167,6 +169,7 @@ impl BusDevice for Cmos {
                     0x09 => to_bcd((now.year() % 100) as u8),
                     // Bit 5 for 32kHz clock. Bit 7 for Update in Progress
                     0x0a => (1 << 5) | ((update_in_progress as u8) << 7),
+                    0x0c => 0,
                     // Bit 0-6 are reserved and must be 0.
                     // Bit 7 must be 1 (CMOS has power)
                     0x0d => 1 << 7,
