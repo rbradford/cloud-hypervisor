@@ -2244,7 +2244,9 @@ impl MemoryManager {
 
             let mut total_ram_size: u64 = 0;
             for zone in zones.iter() {
-                total_ram_size += zone.size;
+                total_ram_size = total_ram_size
+                    .checked_add(zone.size)
+                    .ok_or(Error::GuestAddressOverFlow)?;
 
                 if zone.shared && zone.file.is_some() && zone.host_numa_node.is_some() {
                     error!(
@@ -4887,5 +4889,29 @@ mod tests {
         json.as_object_mut().unwrap().remove("snapshot_mode");
         let old: MemoryManagerSnapshotData = serde_json::from_value(json).unwrap();
         assert_eq!(old.snapshot_mode, SnapshotMode::Full);
+    }
+
+    #[test]
+    fn validate_memory_config_rejects_zone_size_overflow() {
+        let config = MemoryConfig {
+            size: 0,
+            zones: Box::new([
+                MemoryZoneConfig {
+                    id: "z0".to_owned(),
+                    size: u64::MAX / 2 + 1,
+                    ..Default::default()
+                },
+                MemoryZoneConfig {
+                    id: "z1".to_owned(),
+                    size: u64::MAX / 2 + 1,
+                    ..Default::default()
+                },
+            ]),
+            ..Default::default()
+        };
+        assert!(matches!(
+            MemoryManager::validate_memory_config(&config, true),
+            Err(Error::GuestAddressOverFlow)
+        ));
     }
 }
