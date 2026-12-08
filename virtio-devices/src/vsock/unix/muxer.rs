@@ -39,8 +39,8 @@
 //! mapping `RawFd`s to `EpollListener`s.
 
 use std::cmp::max;
-use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::io::{self, ErrorKind};
 use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
@@ -173,6 +173,8 @@ pub struct VsockMuxer {
     /// - in response to EPOLLIN events (e.g. data available to be read from an AF_UNIX
     ///   socket).
     rxq: MuxerRxQ,
+    /// Pending reset packets for connections restored from a snapshot.
+    pending_rsts: VecDeque<ConnectionInfo>,
     /// A queue used for terminating connections that are taking too long to shut down.
     killq: MuxerKillQ,
     /// The Unix socket, through which host-initiated connections are accepted.
@@ -198,6 +200,12 @@ impl VsockChannel for VsockMuxer {
     /// - `Err(VsockError::NoData)`: there was no available data with which to fill in the
     ///   packet.
     fn recv_pkt(&mut self, pkt: &mut VsockPacket) -> VsockResult<()> {
+        if let Some((local_port, peer_port, socket_type)) = self.pending_rsts.pop_front() {
+            self.init_rst_pkt(pkt, local_port, peer_port, socket_type);
+            debug!("vsock muxer: RX pkt: {:?}", pkt.hdr());
+            return Ok(());
+        }
+
         // We'll look for instructions on how to build the RX packet in the RX queue. If the
         // queue is empty, that doesn't necessarily mean we don't have any pending RX, since
         // the queue might be out-of-sync. If that's the case, we'll attempt to sync it first,
@@ -216,16 +224,7 @@ impl VsockChannel for VsockMuxer {
                     local_port,
                     peer_port,
                 } => {
-                    pkt.set_op(uapi::VSOCK_OP_RST)
-                        .set_src_cid(uapi::VSOCK_HOST_CID)
-                        .set_dst_cid(self.cid)
-                        .set_src_port(local_port)
-                        .set_dst_port(peer_port)
-                        .set_len(0)
-                        .set_type(socket_type)
-                        .set_flags(0)
-                        .set_buf_alloc(0)
-                        .set_fwd_cnt(0);
+                    self.init_rst_pkt(pkt, local_port, peer_port, socket_type);
                     self.rxq.pop().unwrap();
                     return Ok(());
                 }
@@ -334,7 +333,7 @@ impl VsockChannel for VsockMuxer {
     /// Check if the muxer has any pending RX data, with which to fill a guest-provided RX
     /// buffer.
     fn has_pending_rx(&self) -> bool {
-        !self.rxq.is_empty() || !self.rxq.is_synced()
+        !self.pending_rsts.is_empty() || !self.rxq.is_empty() || !self.rxq.is_synced()
     }
 }
 
@@ -397,13 +396,12 @@ impl VsockBackend for VsockMuxer {
         self.conn_map
             .keys()
             .map(|key| (key.local_port, key.peer_port, key.socket_type))
+            .chain(self.pending_rsts.iter().copied())
             .collect()
     }
 
     fn queue_rst_for_connections(&mut self, conns: Vec<ConnectionInfo>) {
-        for (local_port, peer_port, socket_type) in conns {
-            self.enq_rst(local_port, peer_port, socket_type);
-        }
+        self.pending_rsts.extend(conns);
     }
 
     fn local_port_last(&self) -> Option<u32> {
@@ -439,6 +437,7 @@ impl VsockMuxer {
             host_sock_path,
             epoll_file,
             rxq: MuxerRxQ::new(),
+            pending_rsts: VecDeque::new(),
             conn_map: HashMap::with_capacity(defs::MAX_CONNECTIONS),
             listener_map: HashMap::with_capacity(defs::MAX_CONNECTIONS + 1),
             partial_command_map: Default::default(),
@@ -684,6 +683,10 @@ impl VsockMuxer {
     fn remove_connection(&mut self, key: ConnMapKey) {
         if let Some(conn) = self.conn_map.remove(&key) {
             self.remove_listener(conn.get_polled_fd());
+        }
+        if !self.pending_rsts.is_empty() {
+            let conn = (key.local_port, key.peer_port, key.socket_type);
+            self.pending_rsts.retain(|&pending| pending != conn);
         }
         self.free_local_port(key);
     }
@@ -951,6 +954,25 @@ impl VsockMuxer {
             // more to kill.
             self.sweep_killq();
         }
+    }
+
+    fn init_rst_pkt(
+        &self,
+        pkt: &mut VsockPacket,
+        local_port: u32,
+        peer_port: u32,
+        socket_type: u16,
+    ) {
+        pkt.set_op(uapi::VSOCK_OP_RST)
+            .set_src_cid(uapi::VSOCK_HOST_CID)
+            .set_dst_cid(self.cid)
+            .set_src_port(local_port)
+            .set_dst_port(peer_port)
+            .set_len(0)
+            .set_type(socket_type)
+            .set_flags(0)
+            .set_buf_alloc(0)
+            .set_fwd_cnt(0);
     }
 
     /// Enqueue an RST packet into `self.rxq`.
@@ -2022,5 +2044,29 @@ mod tests {
             )),
             Ok(1337)
         );
+    }
+
+    #[test]
+    fn test_restore_resets_exceeding_rxq_size() {
+        let mut ctx = MuxerTestContext::new("restore_resets_exceeding_rxq_size");
+        let count = defs::MUXER_RXQ_SIZE + 44;
+        let expected: Vec<ConnectionInfo> = (0..count as u32)
+            .map(|i| (1000 + i, 2000 + i, uapi::VSOCK_TYPE_STREAM))
+            .collect();
+
+        ctx.muxer.queue_rst_for_connections(expected.clone());
+        assert!(ctx.muxer.has_pending_rx());
+        assert_eq!(ctx.muxer.connections().len(), count);
+
+        for (local_port, peer_port, socket_type) in expected {
+            ctx.recv();
+            assert_eq!(ctx.pkt.op(), uapi::VSOCK_OP_RST);
+            assert_eq!(ctx.pkt.src_port(), local_port);
+            assert_eq!(ctx.pkt.dst_port(), peer_port);
+            assert_eq!(ctx.pkt.type_(), socket_type);
+        }
+
+        assert!(!ctx.muxer.has_pending_rx());
+        assert!(ctx.muxer.connections().is_empty());
     }
 }
