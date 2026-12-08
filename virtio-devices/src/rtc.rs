@@ -16,12 +16,12 @@ use seccompiler::SeccompAction;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use virtio_queue::{Queue, QueueT};
-use vm_memory::{Address, Bytes, GuestAddressSpace, guest_memory};
+use vm_memory::{Bytes, GuestAddressSpace, guest_memory};
 use vm_migration::{Migratable, MigratableError, Pausable, Snapshot, Snapshottable, Transportable};
 use vm_virtio::AccessPlatform;
 use vm_virtio::checked_descriptor::DescriptorChainExt;
 use vmm_sys_util::eventfd::EventFd;
-use zerocopy::{FromBytes, FromZeros, Immutable, IntoBytes};
+use zerocopy::{FromBytes, Immutable, IntoBytes};
 
 use super::{
     ActivateResult, EPOLL_HELPER_EVENT_LAST, EpollHelper, EpollHelperError, EpollHelperHandler,
@@ -148,6 +148,18 @@ enum VirtioRtcResponse {
     Error(VirtioRtcRespHead),
 }
 
+impl VirtioRtcResponse {
+    fn as_bytes(&self) -> &[u8] {
+        match self {
+            Self::Cfg(resp) => resp.as_bytes(),
+            Self::ClockCap(resp) => resp.as_bytes(),
+            Self::Read(resp) => resp.as_bytes(),
+            Self::CrossCap(resp) => resp.as_bytes(),
+            Self::Error(resp) => resp.as_bytes(),
+        }
+    }
+}
+
 #[derive(Error, Debug)]
 enum Error {
     #[error("Descriptor chain too short")]
@@ -208,75 +220,98 @@ impl RtcEpollHandler {
         M: Deref,
         M::Target: vm_memory::GuestMemoryBackend,
     {
-        let req_desc = desc_chain
-            .next_checked(access_platform)
-            .map_err(|addr| Error::GuestMemoryRead(guest_memory::Error::InvalidGuestAddress(addr)))?
-            .ok_or(Error::DescriptorChainTooShort)?;
-        let req_len = req_desc.len();
+        const HEAD_LEN: usize = size_of::<VirtioRtcReqHead>();
+        const MAX_REQ_LEN: usize = HEAD_LEN + size_of::<VirtioRtcReqClockBody>();
+        const _: () =
+            assert!(size_of::<VirtioRtcReqClockBody>() == size_of::<VirtioRtcReqCrossCapBody>());
 
-        // The request descriptor must be readable by the device.
-        if req_desc.is_write_only() || req_len < size_of::<VirtioRtcReqHead>() as u32 {
-            return Err(Error::InvalidDescriptor);
+        let mut req_buf = [0u8; MAX_REQ_LEN];
+        let mut req_len: usize = 0;
+        let mut seen_writable = false;
+        let mut resp_descs = Vec::new();
+        let mut resp_cap: usize = 0;
+
+        while let Some(desc) = desc_chain.next_checked(access_platform).map_err(|addr| {
+            if seen_writable {
+                Error::GuestMemoryWrite(guest_memory::Error::InvalidGuestAddress(addr))
+            } else {
+                Error::GuestMemoryRead(guest_memory::Error::InvalidGuestAddress(addr))
+            }
+        })? {
+            let len = desc.len() as usize;
+            if desc.is_write_only() {
+                seen_writable = true;
+                resp_cap = resp_cap.saturating_add(len);
+                if len > 0 {
+                    resp_descs.push((desc.addr(), len));
+                }
+            } else {
+                // Device-readable descriptors must precede device-writable ones.
+                if seen_writable {
+                    return Err(Error::InvalidDescriptor);
+                }
+                if req_len < req_buf.len() && len > 0 {
+                    let to_read = len.min(req_buf.len() - req_len);
+                    desc_chain
+                        .memory()
+                        .read_slice(&mut req_buf[req_len..req_len + to_read], desc.addr())
+                        .map_err(Error::GuestMemoryRead)?;
+                }
+                req_len = req_len.saturating_add(len);
+            }
         }
 
-        // Read the request header
-        let mut req_head = VirtioRtcReqHead::new_zeroed();
-        desc_chain
-            .memory()
-            .read_slice(req_head.as_mut_bytes(), req_desc.addr())
-            .map_err(Error::GuestMemoryRead)?;
+        if req_len < HEAD_LEN {
+            return Err(if !seen_writable && req_len == 0 {
+                Error::DescriptorChainTooShort
+            } else {
+                Error::InvalidDescriptor
+            });
+        }
+        if !seen_writable {
+            return Err(Error::DescriptorChainTooShort);
+        }
 
-        let body_addr = req_desc
-            .addr()
-            .checked_add(size_of::<VirtioRtcReqHead>() as u64)
-            .ok_or(Error::InvalidDescriptor)?;
+        let req_head = VirtioRtcReqHead::read_from_bytes(&req_buf[..HEAD_LEN])
+            .map_err(|_| Error::InvalidDescriptor)?;
 
         // Parse the full request based on msg_type
         let request = match req_head.msg_type {
             VIRTIO_RTC_REQ_CFG => VirtioRtcRequest::Cfg,
             VIRTIO_RTC_REQ_CLOCK_CAP => {
-                if req_len
-                    < (size_of::<VirtioRtcReqHead>() + size_of::<VirtioRtcReqClockBody>()) as u32
-                {
+                if req_len < HEAD_LEN + size_of::<VirtioRtcReqClockBody>() {
                     VirtioRtcRequest::Invalid
                 } else {
-                    let mut body = VirtioRtcReqClockBody::new_zeroed();
-                    desc_chain
-                        .memory()
-                        .read_slice(body.as_mut_bytes(), body_addr)
-                        .map_err(Error::GuestMemoryRead)?;
+                    let body = VirtioRtcReqClockBody::read_from_bytes(
+                        &req_buf[HEAD_LEN..HEAD_LEN + size_of::<VirtioRtcReqClockBody>()],
+                    )
+                    .map_err(|_| Error::InvalidDescriptor)?;
                     VirtioRtcRequest::ClockCap {
                         clock_id: body.clock_id,
                     }
                 }
             }
             VIRTIO_RTC_REQ_READ => {
-                if req_len
-                    < (size_of::<VirtioRtcReqHead>() + size_of::<VirtioRtcReqClockBody>()) as u32
-                {
+                if req_len < HEAD_LEN + size_of::<VirtioRtcReqClockBody>() {
                     VirtioRtcRequest::Invalid
                 } else {
-                    let mut body = VirtioRtcReqClockBody::new_zeroed();
-                    desc_chain
-                        .memory()
-                        .read_slice(body.as_mut_bytes(), body_addr)
-                        .map_err(Error::GuestMemoryRead)?;
+                    let body = VirtioRtcReqClockBody::read_from_bytes(
+                        &req_buf[HEAD_LEN..HEAD_LEN + size_of::<VirtioRtcReqClockBody>()],
+                    )
+                    .map_err(|_| Error::InvalidDescriptor)?;
                     VirtioRtcRequest::Read {
                         clock_id: body.clock_id,
                     }
                 }
             }
             VIRTIO_RTC_REQ_CROSS_CAP => {
-                if req_len
-                    < (size_of::<VirtioRtcReqHead>() + size_of::<VirtioRtcReqCrossCapBody>()) as u32
-                {
+                if req_len < HEAD_LEN + size_of::<VirtioRtcReqCrossCapBody>() {
                     VirtioRtcRequest::Invalid
                 } else {
-                    let mut body = VirtioRtcReqCrossCapBody::new_zeroed();
-                    desc_chain
-                        .memory()
-                        .read_slice(body.as_mut_bytes(), body_addr)
-                        .map_err(Error::GuestMemoryRead)?;
+                    let body = VirtioRtcReqCrossCapBody::read_from_bytes(
+                        &req_buf[HEAD_LEN..HEAD_LEN + size_of::<VirtioRtcReqCrossCapBody>()],
+                    )
+                    .map_err(|_| Error::InvalidDescriptor)?;
                     VirtioRtcRequest::CrossCap {
                         clock_id: body.clock_id,
                         _hw_counter: body.hw_counter,
@@ -287,79 +322,39 @@ impl RtcEpollHandler {
         };
 
         let response = Self::handle_request(&request);
-
-        let resp_desc = desc_chain
-            .next_checked(access_platform)
-            .map_err(|addr| {
-                Error::GuestMemoryWrite(guest_memory::Error::InvalidGuestAddress(addr))
-            })?
-            .ok_or(Error::DescriptorChainTooShort)?;
-
-        // The response descriptor must be writable by the device.
-        if !resp_desc.is_write_only() {
-            return Err(Error::InvalidDescriptor);
-        }
-
-        let resp_len = match &response {
-            VirtioRtcResponse::Cfg(_) => size_of::<VirtioRtcRespCfg>() as u32,
-            VirtioRtcResponse::ClockCap(_) => size_of::<VirtioRtcRespClockCap>() as u32,
-            VirtioRtcResponse::Read(_) => size_of::<VirtioRtcRespRead>() as u32,
-            VirtioRtcResponse::CrossCap(_) => size_of::<VirtioRtcRespCrossCap>() as u32,
-            VirtioRtcResponse::Error(_) => size_of::<VirtioRtcRespHead>() as u32,
+        let einval = VirtioRtcRespHead {
+            status: VIRTIO_RTC_S_EINVAL,
+            ..Default::default()
+        };
+        let resp_bytes = if resp_cap < response.as_bytes().len() {
+            // If the write-only buffers can at least hold the response head,
+            // write an EINVAL status per the spec.
+            if resp_cap >= size_of::<VirtioRtcRespHead>() {
+                einval.as_bytes()
+            } else {
+                return Err(Error::InvalidDescriptor);
+            }
+        } else {
+            if let VirtioRtcResponse::Error(resp) = &response {
+                warn!("virtio-rtc: responding with error status {}", resp.status);
+            }
+            response.as_bytes()
         };
 
-        if resp_desc.len() < resp_len {
-            // If the write-only buffer can at least hold the response head,
-            // write an EINVAL status per the spec.
-            if resp_desc.len() >= size_of::<VirtioRtcRespHead>() as u32 {
-                let einval = VirtioRtcRespHead {
-                    status: VIRTIO_RTC_S_EINVAL,
-                    ..Default::default()
-                };
-                desc_chain
-                    .memory()
-                    .write_slice(einval.as_bytes(), resp_desc.addr())
-                    .map_err(Error::GuestMemoryWrite)?;
-                return Ok(size_of::<VirtioRtcRespHead>() as u32);
+        let mut remaining = resp_bytes;
+        for (addr, len) in resp_descs {
+            if remaining.is_empty() {
+                break;
             }
-            return Err(Error::InvalidDescriptor);
+            let chunk = remaining.len().min(len);
+            desc_chain
+                .memory()
+                .write_slice(&remaining[..chunk], addr)
+                .map_err(Error::GuestMemoryWrite)?;
+            remaining = &remaining[chunk..];
         }
 
-        match &response {
-            VirtioRtcResponse::Cfg(resp) => {
-                desc_chain
-                    .memory()
-                    .write_slice((*resp).as_bytes(), resp_desc.addr())
-                    .map_err(Error::GuestMemoryWrite)?;
-            }
-            VirtioRtcResponse::ClockCap(resp) => {
-                desc_chain
-                    .memory()
-                    .write_slice((*resp).as_bytes(), resp_desc.addr())
-                    .map_err(Error::GuestMemoryWrite)?;
-            }
-            VirtioRtcResponse::Read(resp) => {
-                desc_chain
-                    .memory()
-                    .write_slice((*resp).as_bytes(), resp_desc.addr())
-                    .map_err(Error::GuestMemoryWrite)?;
-            }
-            VirtioRtcResponse::CrossCap(resp) => {
-                desc_chain
-                    .memory()
-                    .write_slice((*resp).as_bytes(), resp_desc.addr())
-                    .map_err(Error::GuestMemoryWrite)?;
-            }
-            VirtioRtcResponse::Error(resp) => {
-                warn!("virtio-rtc: responding with error status {}", resp.status);
-                desc_chain
-                    .memory()
-                    .write_slice((*resp).as_bytes(), resp_desc.addr())
-                    .map_err(Error::GuestMemoryWrite)?;
-            }
-        }
-
-        Ok(resp_len)
+        Ok(resp_bytes.len() as u32)
     }
 
     fn handle_request(req: &VirtioRtcRequest) -> VirtioRtcResponse {
@@ -669,3 +664,104 @@ impl Snapshottable for Rtc {
 
 impl Transportable for Rtc {}
 impl Migratable for Rtc {}
+
+#[cfg(test)]
+mod tests {
+    use std::assert_matches;
+
+    use virtio_bindings::virtio_ring::{VRING_DESC_F_NEXT, VRING_DESC_F_WRITE};
+    use vm_memory::GuestAddress;
+    use vm_virtio::queue::testing::VirtQueue;
+
+    use super::*;
+
+    fn run_chain(mem: &GuestMemory, descs: &[(u64, u32, u16)]) -> Result<u32, Error> {
+        let mem_guard = mem.memory();
+        let vq = VirtQueue::new(GuestAddress(0x1000), &*mem_guard, 8);
+        for (i, &(addr, len, flags)) in descs.iter().enumerate() {
+            let (flags, next) = if i + 1 < descs.len() {
+                (flags | VRING_DESC_F_NEXT as u16, (i + 1) as u16)
+            } else {
+                (flags, 0)
+            };
+            vq.dtable[i].set(addr, len, flags, next);
+        }
+        vq.avail.ring[0].set(0);
+        vq.avail.idx.set(1);
+
+        let mut queue = vq.create_queue();
+        let mut chain = queue.pop_descriptor_chain(mem.memory()).unwrap();
+        RtcEpollHandler::process_descriptor(None, &mut chain)
+    }
+
+    #[test]
+    fn split_request_and_response_descriptors() {
+        let mem = GuestMemory::from_ranges(&[(GuestAddress(0), 0x10000)]).unwrap();
+        let head = VirtioRtcReqHead {
+            msg_type: VIRTIO_RTC_REQ_CLOCK_CAP,
+            ..Default::default()
+        };
+        let body = VirtioRtcReqClockBody {
+            clock_id: 0,
+            ..Default::default()
+        };
+        mem.memory()
+            .write_slice(head.as_bytes(), GuestAddress(0x2000))
+            .unwrap();
+        mem.memory()
+            .write_slice(body.as_bytes(), GuestAddress(0x2100))
+            .unwrap();
+
+        let write = VRING_DESC_F_WRITE as u16;
+        let len = run_chain(
+            &mem,
+            &[
+                (0x2000, 8, 0),
+                (0x2100, 8, 0),
+                (0x3000, 8, write),
+                (0x3100, 8, write),
+            ],
+        )
+        .unwrap();
+        assert_eq!(len, size_of::<VirtioRtcRespClockCap>() as u32);
+
+        let mut raw = [0u8; size_of::<VirtioRtcRespClockCap>()];
+        mem.memory()
+            .read_slice(&mut raw[..8], GuestAddress(0x3000))
+            .unwrap();
+        mem.memory()
+            .read_slice(&mut raw[8..], GuestAddress(0x3100))
+            .unwrap();
+        let resp = VirtioRtcRespClockCap::read_from_bytes(&raw).unwrap();
+        assert_eq!(resp.head.status, VIRTIO_RTC_S_OK);
+        assert_eq!(resp.type_, VIRTIO_RTC_CLOCK_UTC_MAYBE_SMEARED);
+
+        // Short split response buffer falls back to 8-byte EINVAL status.
+        let len = run_chain(
+            &mem,
+            &[
+                (0x2000, 8, 0),
+                (0x2100, 8, 0),
+                (0x3200, 4, write),
+                (0x3300, 4, write),
+            ],
+        )
+        .unwrap();
+        assert_eq!(len, size_of::<VirtioRtcRespHead>() as u32);
+        let mut head_bytes = [0u8; size_of::<VirtioRtcRespHead>()];
+        mem.memory()
+            .read_slice(&mut head_bytes[..4], GuestAddress(0x3200))
+            .unwrap();
+        mem.memory()
+            .read_slice(&mut head_bytes[4..], GuestAddress(0x3300))
+            .unwrap();
+        let err_head = VirtioRtcRespHead::read_from_bytes(&head_bytes).unwrap();
+        assert_eq!(err_head.status, VIRTIO_RTC_S_EINVAL);
+
+        // Readable descriptor after a writable descriptor is rejected.
+        assert_matches!(
+            run_chain(&mem, &[(0x2000, 8, 0), (0x3000, 8, write), (0x2100, 8, 0)]),
+            Err(Error::InvalidDescriptor)
+        );
+    }
+}
