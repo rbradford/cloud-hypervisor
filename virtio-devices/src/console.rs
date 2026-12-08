@@ -295,7 +295,9 @@ impl ConsoleEpollHandler {
                         warn!("Failed to read from transmitq descriptor: {e}");
                         continue;
                     }
-                    if let Err(e) = out.write_all(&buf) {
+                    if let Err(e) = out.write_all(&buf)
+                        && e.kind() != io::ErrorKind::WouldBlock
+                    {
                         warn!("Failed to write console output: {e}");
                     }
                 }
@@ -309,6 +311,7 @@ impl ConsoleEpollHandler {
         if used_descs
             && let Some(out) = &mut self.out
             && let Err(e) = out.flush()
+            && e.kind() != io::ErrorKind::WouldBlock
         {
             warn!("Failed to flush console output: {e}");
         }

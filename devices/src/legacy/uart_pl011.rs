@@ -319,8 +319,17 @@ impl Pl011 {
                 if self.is_loopback() {
                     self.enqueue_rx_bytes(&[byte]);
                 } else if let Some(out) = self.out.as_mut() {
-                    out.write_all(&[byte]).map_err(Error::WriteAllFailure)?;
-                    out.flush().map_err(Error::FlushFailure)?;
+                    match out.write_all(&[byte]) {
+                        Ok(()) => {
+                            if let Err(e) = out.flush()
+                                && e.kind() != io::ErrorKind::WouldBlock
+                            {
+                                return Err(Error::FlushFailure(e));
+                            }
+                        }
+                        Err(e) if e.kind() == io::ErrorKind::WouldBlock => {}
+                        Err(e) => return Err(Error::WriteAllFailure(e)),
+                    }
                 }
                 self.trigger_interrupt().map_err(Error::InterruptFailure)?;
             }

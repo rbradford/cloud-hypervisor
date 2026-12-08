@@ -15,7 +15,7 @@ use std::mem::zeroed;
 use std::net::{SocketAddr, TcpListener};
 use std::os::fd::{AsRawFd, FromRawFd, RawFd};
 use std::os::unix::fs::OpenOptionsExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::{io, result};
 
@@ -228,6 +228,15 @@ fn create_pty() -> io::Result<(File, File, PathBuf)> {
     Ok((main, unsafe { File::from_raw_fd(sub_fd) }, path))
 }
 
+fn create_console_file(path: &Path) -> io::Result<File> {
+    OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .custom_flags(libc::O_NONBLOCK)
+        .open(path)
+}
+
 fn dup_stdout() -> errno::Result<File> {
     // SAFETY: FFI call to dup. Trivially safe.
     let stdout = unsafe { libc::dup(libc::STDOUT_FILENO) };
@@ -235,7 +244,17 @@ fn dup_stdout() -> errno::Result<File> {
         return errno::errno_result();
     }
     // SAFETY: stdout is valid and owned solely by us.
-    Ok(unsafe { File::from_raw_fd(stdout) })
+    let file = unsafe { File::from_raw_fd(stdout) };
+    // SAFETY: FFI call on valid owned file descriptor.
+    let flags = unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETFL) };
+    if flags == -1 {
+        return errno::errno_result();
+    }
+    // SAFETY: FFI call on valid owned file descriptor.
+    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK) } == -1 {
+        return errno::errno_result();
+    }
+    Ok(file)
 }
 
 pub(crate) fn pre_create_console_devices(vmm: &mut Vmm) -> ConsoleDeviceResult<ConsoleInfo> {
@@ -250,11 +269,12 @@ pub(crate) fn pre_create_console_devices(vmm: &mut Vmm) -> ConsoleDeviceResult<C
     let console_info = ConsoleInfo {
         console: match &mut vmconfig.console.output {
             ConsoleOutput::File { file: path } => {
-                let file =
-                    File::create(&*path).map_err(|e| ConsoleDeviceError::CreateConsoleFile {
+                let file = create_console_file(path).map_err(|e| {
+                    ConsoleDeviceError::CreateConsoleFile {
                         path: path.clone(),
                         source: e,
-                    })?;
+                    }
+                })?;
                 ConsoleTransport::File(Arc::new(file))
             }
             ConsoleOutput::Pty { file } => {
@@ -316,11 +336,12 @@ pub(crate) fn pre_create_console_devices(vmm: &mut Vmm) -> ConsoleDeviceResult<C
         },
         serial: match &mut vmconfig.serial.output {
             ConsoleOutput::File { file: path } => {
-                let file =
-                    File::create(&*path).map_err(|e| ConsoleDeviceError::CreateConsoleFile {
+                let file = create_console_file(path).map_err(|e| {
+                    ConsoleDeviceError::CreateConsoleFile {
                         path: path.clone(),
                         source: e,
-                    })?;
+                    }
+                })?;
                 ConsoleTransport::File(Arc::new(file))
             }
             ConsoleOutput::Pty { file } => {
@@ -374,11 +395,12 @@ pub(crate) fn pre_create_console_devices(vmm: &mut Vmm) -> ConsoleDeviceResult<C
         #[cfg(target_arch = "x86_64")]
         debug: match &mut vmconfig.debug_console.output {
             ConsoleOutput::File { file: path } => {
-                let file =
-                    File::create(&*path).map_err(|e| ConsoleDeviceError::CreateConsoleFile {
+                let file = create_console_file(path).map_err(|e| {
+                    ConsoleDeviceError::CreateConsoleFile {
                         path: path.clone(),
                         source: e,
-                    })?;
+                    }
+                })?;
                 ConsoleTransport::File(Arc::new(file))
             }
             ConsoleOutput::Pty { file } => {

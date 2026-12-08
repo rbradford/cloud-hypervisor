@@ -288,10 +288,12 @@ impl Serial {
                         self.recv_data()?;
                     }
                 } else {
-                    let output_result = self
-                        .out
-                        .as_mut()
-                        .map_or(Ok(()), |out| out.write_all(&[v]).and_then(|()| out.flush()));
+                    let output_result = self.out.as_mut().map_or(Ok(()), |out| {
+                        match out.write_all(&[v]).and_then(|()| out.flush()) {
+                            Err(e) if e.kind() == io::ErrorKind::WouldBlock => Ok(()),
+                            res => res,
+                        }
+                    });
                     let interrupt_result = self.raise_thr_empty_interrupt();
                     output_result?;
                     interrupt_result?;
