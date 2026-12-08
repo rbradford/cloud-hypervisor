@@ -36,6 +36,7 @@ const PVMEMCONTROL_SUBSYSTEM_ID: u16 = 0x011F;
 
 const MAJOR_VERSION: u64 = 1;
 const MINOR_VERSION: u64 = 0;
+const MAX_CONNECTIONS: usize = 4096;
 
 #[derive(Error, Debug)]
 pub enum Error {
@@ -354,6 +355,11 @@ impl PvmemcontrolDevice {
             size_of::<PvmemcontrolResp>().max(size_of::<PvmemcontrolReq>()),
         ) {
             warn!("guest sent invalid phys addr {:#x}", buf_phys_addr.0);
+            return Self::error_state();
+        }
+
+        if state.port_buf_map.len() >= MAX_CONNECTIONS {
+            warn!("pvmemcontrol connection limit ({MAX_CONNECTIONS}) reached");
             return Self::error_state();
         }
 
@@ -990,5 +996,29 @@ mod tests {
         let mut buf = [0u8; 1];
         mem.memory().read_slice(&mut buf, GuestAddress(0)).unwrap();
         assert_eq!(buf[0], 0x5a);
+    }
+
+    #[test]
+    fn register_percpu_buf_enforces_connection_cap() {
+        let mem = GuestMemory::from_ranges(&[(GuestAddress(0), 0x1000)]).unwrap();
+        let mut dev = PvmemcontrolDevice::new("test".to_string(), 0.into(), mem);
+        dev.run_command(PvmemcontrolTransportCommand::Reset);
+
+        for _ in 0..MAX_CONNECTIONS {
+            dev.write_transport(0, &0u64.to_le_bytes());
+            dev.run_command(PvmemcontrolTransportCommand::Register);
+            assert!(matches!(
+                dev.transport.command,
+                PvmemcontrolTransportCommand::Ack
+            ));
+        }
+
+        dev.write_transport(0, &0u64.to_le_bytes());
+        dev.run_command(PvmemcontrolTransportCommand::Register);
+        assert!(matches!(
+            dev.transport.command,
+            PvmemcontrolTransportCommand::Error
+        ));
+        assert!(matches!(dev.state, PvmemcontrolState::Broken));
     }
 }
