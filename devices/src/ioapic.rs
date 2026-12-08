@@ -176,7 +176,7 @@ impl BusDevice for Ioapic {
         let value = u32::from_le_bytes(data);
 
         match offset as u8 {
-            IOREGSEL_OFF => self.reg_sel = value,
+            IOREGSEL_OFF => self.reg_sel = value & 0xff,
             IOWIN_OFF => self.ioapic_write(value),
             _ => {
                 debug!("IOAPIC: failed writing at offset {offset}");
@@ -204,7 +204,7 @@ impl Ioapic {
         {
             (
                 state.id_reg,
-                state.reg_sel,
+                state.reg_sel & 0xff,
                 state.reg_entries,
                 state.used_entries,
                 GuestAddress(state.apic_address),
