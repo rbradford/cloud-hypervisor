@@ -1380,6 +1380,16 @@ pub struct IommuState {
     domains: DomainsState,
     #[serde(default)]
     probe_size: u32,
+    #[serde(default = "IommuState::default_bypass")]
+    bypass: bool,
+}
+
+impl IommuState {
+    // Older snapshots did not save the field, and restoring them always
+    // enabled bypass.
+    fn default_bypass() -> bool {
+        true
+    }
 }
 
 fn restore_domain_mappings(entries: Vec<(u64, Mapping)>) -> io::Result<BTreeMap<u64, Mapping>> {
@@ -1426,6 +1436,8 @@ impl Iommu {
         access_platform_enabled: bool,
         state: Option<IommuState>,
     ) -> io::Result<(Self, Arc<IommuMapping>)> {
+        // Unattached endpoints start in bypass mode unless restored otherwise.
+        let bypass = state.as_ref().is_none_or(|state| state.bypass);
         let (mut avail_features, acked_features, endpoints, domains, paused, restored_probe_size) =
             if let Some(state) = state {
                 info!("Restoring virtio-iommu {id}");
@@ -1476,6 +1488,7 @@ impl Iommu {
 
         let mut config = VirtioIommuConfig {
             page_size_mask: VIRTIO_IOMMU_PAGE_SIZE_MASK,
+            bypass: u8::from(bypass),
             probe_size: PROBE_PROP_SIZE * (1 + reserved_regions.len() as u32),
             ..Default::default()
         };
@@ -1497,7 +1510,7 @@ impl Iommu {
             valid_endpoints: RwLock::new(BTreeSet::new()),
             endpoints: Arc::new(RwLock::new(endpoints)),
             domains: Arc::new(RwLock::new(domains)),
-            bypass: AtomicBool::new(true),
+            bypass: AtomicBool::new(bypass),
             msi_iova_space,
         });
 
@@ -1552,21 +1565,8 @@ impl Iommu {
                 })
                 .collect(),
             probe_size: self.config.probe_size,
+            bypass: self.config.bypass == 1,
         }
-    }
-
-    fn update_bypass(&mut self) {
-        // Use bypass from config if VIRTIO_IOMMU_F_BYPASS_CONFIG has been negotiated
-        if !self
-            .common
-            .feature_acked(VIRTIO_IOMMU_F_BYPASS_CONFIG.into())
-        {
-            return;
-        }
-
-        let bypass = self.config.bypass == 1;
-        info!("Updating bypass mode to {bypass}");
-        self.mapping.bypass.store(bypass, Ordering::Release);
     }
 
     /// Sets the endpoints placed behind the IOMMU. Requests naming any other
@@ -1635,11 +1635,17 @@ impl VirtioDevice for Iommu {
     }
 
     fn write_config(&mut self, offset: u64, data: &[u8]) {
-        // The "bypass" field is the only mutable field
+        // The "bypass" field is the only mutable field, once
+        // VIRTIO_IOMMU_F_BYPASS_CONFIG has been negotiated.
         let bypass_offset =
             (&raw const self.config.bypass as u64) - (&raw const self.config as u64);
-        if offset != bypass_offset || data.len() != size_of_val(&self.config.bypass) {
-            error!(
+        if offset != bypass_offset
+            || data.len() != size_of_val(&self.config.bypass)
+            || !self
+                .common
+                .feature_acked(VIRTIO_IOMMU_F_BYPASS_CONFIG.into())
+        {
+            debug!(
                 "Attempt to write to read-only field: offset {:x} length {}",
                 offset,
                 data.len()
@@ -1651,7 +1657,9 @@ impl VirtioDevice for Iommu {
         // never present a value other than 0 or 1.
         self.config.bypass = data[0] & 1;
 
-        self.update_bypass();
+        let bypass = self.config.bypass == 1;
+        info!("Updating bypass mode to {bypass}");
+        self.mapping.bypass.store(bypass, Ordering::Release);
     }
 
     fn activate(&mut self, context: ActivationContext) -> ActivateResult {
@@ -1741,7 +1749,8 @@ impl Migratable for Iommu {}
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};
     use std::io;
-    use std::sync::atomic::AtomicBool;
+    use std::mem::offset_of;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex, RwLock, Weak};
 
     use seccompiler::SeccompAction;
@@ -2393,6 +2402,45 @@ mod tests {
     }
 
     #[test]
+    fn bypass_field_matches_behaviour_and_survives_restore() {
+        let bypass_offset = offset_of!(super::VirtioIommuConfig, bypass) as u64;
+        let read_bypass = |iommu: &Iommu| {
+            let mut bypass = [0xff];
+            iommu.read_config(bypass_offset, &mut bypass);
+            bypass[0]
+        };
+
+        // Unattached endpoints start in bypass mode, and the field says so.
+        let mut iommu = new_iommu();
+        assert_eq!(read_bypass(&iommu), 1);
+        assert!(iommu.mapping.bypass.load(Ordering::Acquire));
+
+        // The field can only be written once the feature is negotiated.
+        iommu.write_config(bypass_offset, &[0]);
+        assert_eq!(read_bypass(&iommu), 1);
+        assert!(iommu.mapping.bypass.load(Ordering::Acquire));
+        iommu.common.acked_features |= 1 << super::VIRTIO_IOMMU_F_BYPASS_CONFIG;
+        iommu.write_config(bypass_offset, &[0]);
+        assert_eq!(read_bypass(&iommu), 0);
+        assert!(!iommu.mapping.bypass.load(Ordering::Acquire));
+
+        let (restored, restored_mapping) = Iommu::new(
+            "test-iommu-restore".to_string(),
+            SeccompAction::Allow,
+            EventFd::new(EFD_NONBLOCK).unwrap(),
+            (0, 0),
+            Vec::new(),
+            GuestMemory::from_ranges(&[(GuestAddress(0), 0x10000)]).unwrap(),
+            64,
+            false,
+            Some(iommu.state()),
+        )
+        .unwrap();
+        assert_eq!(read_bypass(&restored), 0);
+        assert!(!restored_mapping.bypass.load(Ordering::Acquire));
+    }
+
+    #[test]
     fn restore_validates_domain_mappings() {
         let base_state = new_iommu().state();
         let entry = |iova, gpa, size| {
@@ -2412,6 +2460,7 @@ mod tests {
                 endpoints: vec![(0, 0)],
                 domains: vec![(0, (entries, false))],
                 probe_size: base_state.probe_size,
+                bypass: base_state.bypass,
             };
             Iommu::new(
                 "test-iommu-restore".to_string(),
