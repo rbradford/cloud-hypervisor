@@ -307,16 +307,12 @@ pub struct VhostUserEpollHandler<S: VhostUserFrontendReqHandler> {
     pub resume_evt: EventFd,
     vu_num_queues: u16,
     pause_common: Arc<PauseCommon>,
+    hup_registered: bool,
 }
 
 impl<S: VhostUserFrontendReqHandler> VhostUserEpollHandler<S> {
     pub fn run(&mut self, pause_common: &PauseCommon) -> result::Result<(), EpollHelperError> {
         let mut helper = EpollHelper::new(&self.kill_evt, &self.pause_evt)?;
-        helper.add_event_custom(
-            self.vu.lock().unwrap().socket_handle().as_raw_fd(),
-            HUP_CONNECTION_EVENT,
-            epoll::Events::EPOLLHUP,
-        )?;
 
         if let Some(backend_req_handler) = &self.backend_req_handler {
             helper.add_event(backend_req_handler.as_raw_fd(), BACKEND_REQ_EVENT)?;
@@ -332,6 +328,17 @@ impl<S: VhostUserFrontendReqHandler> VhostUserEpollHandler<S> {
                 POSTCOPY_DONE_EVENT,
                 epoll::Events::EPOLLIN | epoll::Events::EPOLLONESHOT,
             )?;
+        }
+
+        if self.disconnected.load(Ordering::Relaxed) {
+            self.reconnect(&mut helper)?;
+        } else {
+            helper.add_event_custom(
+                self.vu.lock().unwrap().socket_handle().as_raw_fd(),
+                HUP_CONNECTION_EVENT,
+                epoll::Events::EPOLLHUP,
+            )?;
+            self.hup_registered = true;
         }
 
         helper.run(pause_common, self)?;
@@ -363,11 +370,14 @@ impl<S: VhostUserFrontendReqHandler> VhostUserEpollHandler<S> {
                 )));
             }
 
-            helper.del_event_custom(
-                vu.socket_handle().as_raw_fd(),
-                HUP_CONNECTION_EVENT,
-                epoll::Events::EPOLLHUP,
-            )?;
+            if self.hup_registered {
+                helper.del_event_custom(
+                    vu.socket_handle().as_raw_fd(),
+                    HUP_CONNECTION_EVENT,
+                    epoll::Events::EPOLLHUP,
+                )?;
+                self.hup_registered = false;
+            }
             vu.unlink_socket
         };
 
@@ -421,6 +431,7 @@ impl<S: VhostUserFrontendReqHandler> VhostUserEpollHandler<S> {
             HUP_CONNECTION_EVENT,
             epoll::Events::EPOLLHUP,
         )?;
+        self.hup_registered = true;
 
         Ok(())
     }
@@ -635,13 +646,10 @@ impl VhostUserCommon {
     ) -> result::Result<VhostUserEpollHandler<T>, ActivateError> {
         self.guest_memory = Some(mem.clone());
 
-        if self.disconnected.load(Ordering::Relaxed) {
-            warn!(
-                "Not activating disconnected vhost-user device for socket {}",
-                self.socket_path
-            );
+        let Some(vu) = self.vu.as_ref() else {
+            error!("Missing vhost-user handle for socket {}", self.socket_path);
             return Err(ActivateError::BadActivate);
-        }
+        };
 
         let mut inflight: Option<Inflight> =
             if self.acked_protocol_features & VhostUserProtocolFeatures::INFLIGHT_SHMFD.bits() != 0
@@ -659,10 +667,6 @@ impl VhostUserCommon {
                 None
             };
 
-        let Some(vu) = self.vu.as_ref() else {
-            error!("Missing vhost-user handle for socket {}", self.socket_path);
-            return Err(ActivateError::BadActivate);
-        };
         if self.memory_notifier.is_none() {
             let notifier = Arc::new(VhostUserMemoryNotifier {
                 vu: Arc::clone(vu),
@@ -684,9 +688,21 @@ impl VhostUserCommon {
         } else {
             Some(vec![0; queues.len()])
         };
-        vu.lock()
-            .unwrap()
-            .setup(
+        {
+            let mut vu_locked = vu.lock().unwrap();
+            if self.disconnected.load(Ordering::Relaxed) {
+                if !vu_locked.reconnect || vu_locked.postcopy_handler().is_some() {
+                    warn!(
+                        "Not activating disconnected vhost-user device for socket {}",
+                        self.socket_path
+                    );
+                    return Err(ActivateError::BadActivate);
+                }
+                vu_locked.vring_bases = vring_bases;
+                if !restoring {
+                    vu_locked.backend_state = None;
+                }
+            } else if let Err(e) = vu_locked.setup(
                 mem.memory().deref(),
                 &queues,
                 interrupt_cb.as_ref(),
@@ -694,8 +710,25 @@ impl VhostUserCommon {
                 &backend_req_handler,
                 inflight.as_mut(),
                 vring_bases.as_deref(),
-            )
-            .map_err(ActivateError::VhostUserSetup)?;
+            ) {
+                if e.is_transport_lost()
+                    && vu_locked.reconnect
+                    && vu_locked.postcopy_handler().is_none()
+                {
+                    warn!(
+                        "Lost vhost-user backend for socket {} during activation: {e}, reconnecting in worker",
+                        self.socket_path
+                    );
+                    self.disconnected.store(true, Ordering::Relaxed);
+                    vu_locked.vring_bases = vring_bases;
+                    if !restoring {
+                        vu_locked.backend_state = None;
+                    }
+                } else {
+                    return Err(ActivateError::VhostUserSetup(e));
+                }
+            }
+        }
 
         let resume_evt = EventFd::new(libc::EFD_NONBLOCK).map_err(ActivateError::CreateEventFd)?;
         self.resume_evt = Some(
@@ -721,6 +754,7 @@ impl VhostUserCommon {
             resume_evt,
             vu_num_queues: self.vu_num_queues,
             pause_common: Arc::clone(&self.virtio_common.pause_common),
+            hup_registered: false,
         })
     }
 
@@ -1561,6 +1595,164 @@ mod tests {
             device.features(),
             (1u64 << VIRTIO_F_VERSION_1) | device_bits
         );
+        backend.join().unwrap();
+    }
+
+    #[test]
+    fn reactivates_after_reset_stops_disconnected_worker() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        use vmm_sys_util::tempfile::TempFile;
+
+        struct BackendReqHandler;
+        impl VhostUserFrontendReqHandler for BackendReqHandler {}
+
+        let temp_dir = TempDir::new_with_prefix("/tmp/vhost-user-reactivate-").unwrap();
+        let socket_path = temp_dir.as_path().join("backend.sock");
+        let listener = UnixListener::bind(&socket_path).unwrap();
+        let features =
+            (1u64 << VIRTIO_F_VERSION_1) | VhostUserVirtioFeatures::PROTOCOL_FEATURES.bits();
+
+        let (tx_restart, rx_restart) = mpsc::channel::<()>();
+        let backend = thread::spawn(move || {
+            // Initial connection that drops immediately after feature discovery.
+            let (mut first, _) = listener.accept().unwrap();
+            assert!(read_request(&mut first, FrontendReq::SET_OWNER).is_empty());
+            assert!(read_request(&mut first, FrontendReq::GET_FEATURES).is_empty());
+            write_reply(&mut first, FrontendReq::GET_FEATURES, features);
+            drop(first);
+
+            // Wait until the device has been reset, then accept reconnection.
+            rx_restart.recv().unwrap();
+            let (mut second, _) = listener.accept().unwrap();
+            assert!(read_request(&mut second, FrontendReq::SET_OWNER).is_empty());
+            assert!(read_request(&mut second, FrontendReq::GET_FEATURES).is_empty());
+            write_reply(&mut second, FrontendReq::GET_FEATURES, features);
+            assert!(read_request(&mut second, FrontendReq::GET_PROTOCOL_FEATURES).is_empty());
+            write_reply(&mut second, FrontendReq::GET_PROTOCOL_FEATURES, 0);
+            assert_eq!(
+                read_request(&mut second, FrontendReq::SET_PROTOCOL_FEATURES),
+                0u64.to_ne_bytes()
+            );
+            for req in [
+                FrontendReq::SET_FEATURES,
+                FrontendReq::SET_MEM_TABLE,
+                FrontendReq::SET_VRING_NUM,
+                FrontendReq::SET_VRING_ADDR,
+            ] {
+                read_request(&mut second, req);
+            }
+            let base = read_request(&mut second, FrontendReq::SET_VRING_BASE);
+            assert_eq!(u32::from_ne_bytes(base[4..].try_into().unwrap()), 0);
+            read_request(&mut second, FrontendReq::SET_VRING_KICK);
+            read_request(&mut second, FrontendReq::SET_VRING_ENABLE);
+            // Serve the teardown requests sent by common.reset().
+            read_request(&mut second, FrontendReq::SET_VRING_ENABLE);
+            read_request(&mut second, FrontendReq::GET_VRING_BASE);
+            write_reply(&mut second, FrontendReq::GET_VRING_BASE, 0);
+        });
+
+        let kill_evt = EventFd::new(libc::EFD_NONBLOCK).unwrap();
+        let vu = VhostUserHandle::connect(
+            false,
+            socket_path.to_str().unwrap(),
+            1,
+            false,
+            &kill_evt,
+            |_| Ok(()),
+        )
+        .unwrap();
+
+        let backing = TempFile::new().unwrap();
+        let file = backing.as_file().try_clone().unwrap();
+        file.set_len(0x1000).unwrap();
+        let mem = GuestMemory::from_ranges_with_files(&[(
+            GuestAddress(0),
+            0x1000,
+            Some(FileOffset::new(file, 0)),
+        )])
+        .unwrap();
+
+        let make_queue = || {
+            let mut q = Queue::new(8).unwrap();
+            q.set_size(8);
+            q.set_desc_table_address(Some(0x0), Some(0));
+            q.set_avail_ring_address(Some(0x100), Some(0));
+            q.set_used_ring_address(Some(0x200), Some(0));
+            q.set_ready(true);
+            (0u16, q, EventFd::new(libc::EFD_NONBLOCK).unwrap())
+        };
+
+        let mut common = VhostUserCommon {
+            vu: Some(Arc::new(Mutex::new(vu))),
+            socket_path: socket_path.to_str().unwrap().to_string(),
+            vu_num_queues: 1,
+            ..VhostUserCommon::new(VirtioCommon::new(false).unwrap())
+        };
+        common.disconnected.store(true, Ordering::Relaxed);
+        common.reset("vu0");
+
+        // Disconnected device with reconnect disabled must still refuse activation.
+        common.vu.as_ref().unwrap().lock().unwrap().reconnect = false;
+        let queues = [make_queue()];
+        common
+            .virtio_common
+            .activate(&queues, Arc::new(NoopVirtioInterrupt {}))
+            .unwrap();
+        let (kill_evt, pause_evt) = common.virtio_common.dup_eventfds().unwrap();
+        assert_matches!(
+            common
+                .activate::<BackendReqHandler>(
+                    mem.clone(),
+                    &queues,
+                    Arc::new(NoopVirtioInterrupt {}),
+                    1u64 << VIRTIO_F_VERSION_1,
+                    None,
+                    kill_evt,
+                    pause_evt,
+                    false,
+                )
+                .err(),
+            Some(ActivateError::BadActivate)
+        );
+        common.vu.as_ref().unwrap().lock().unwrap().reconnect = true;
+
+        tx_restart.send(()).unwrap();
+        let (kill_evt, pause_evt) = common.virtio_common.dup_eventfds().unwrap();
+        let mut handler = common
+            .activate::<BackendReqHandler>(
+                mem,
+                &queues,
+                Arc::new(NoopVirtioInterrupt {}),
+                1u64 << VIRTIO_F_VERSION_1,
+                None,
+                kill_evt,
+                pause_evt,
+                false,
+            )
+            .unwrap();
+        common
+            .spawn_worker(
+                "vu0",
+                &SeccompAction::Allow,
+                Thread::VirtioGenericVhostUser,
+                &EventFd::new(libc::EFD_NONBLOCK).unwrap(),
+                Arc::new(AtomicU8::new(0)),
+                Arc::new(NoopVirtioInterrupt {}),
+                move |pause_common| handler.run(pause_common),
+            )
+            .unwrap();
+
+        for _ in 0..100 {
+            if !common.disconnected.load(Ordering::Relaxed) {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(!common.disconnected.load(Ordering::Relaxed));
+
+        common.reset("vu0");
         backend.join().unwrap();
     }
 }
