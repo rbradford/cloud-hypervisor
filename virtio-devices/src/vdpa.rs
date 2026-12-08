@@ -20,7 +20,7 @@ use vhost::{VhostBackend, VringConfigData};
 use virtio_queue::desc::RawDescriptor;
 use virtio_queue::{Queue, QueueT};
 use vm_allocator::{GuestMemoryNotification, GuestRegion};
-use vm_device::dma_mapping::{ExternalDmaMapping, ExternalDmaMappingError};
+use vm_device::dma_mapping::{DmaMapFlags, ExternalDmaMapping, ExternalDmaMappingError};
 use vm_memory::{Address, GuestAddress, GuestAddressSpace, GuestMemoryBackend, GuestMemoryRegion};
 use vm_migration::{Migratable, MigratableError, Pausable, Snapshot, Snapshottable, Transportable};
 use vm_virtio::{AccessPlatform, Translatable};
@@ -620,6 +620,25 @@ where
     M::M: GuestMemoryBackend,
 {
     fn map(&self, iova: u64, gpa: u64, size: u64) -> result::Result<(), ExternalDmaMappingError> {
+        self.map_with_flags(iova, gpa, size, DmaMapFlags::READ | DmaMapFlags::WRITE)
+    }
+
+    fn map_with_flags(
+        &self,
+        iova: u64,
+        gpa: u64,
+        size: u64,
+        flags: DmaMapFlags,
+    ) -> result::Result<(), ExternalDmaMappingError> {
+        if flags.is_empty() {
+            return Err(ExternalDmaMappingError::UnsupportedFlags {
+                iova,
+                gpa,
+                size,
+                flags,
+            });
+        }
+
         let mem = self.memory.memory();
         let guest_addr = GuestAddress(gpa);
         let user_addr = get_host_address_range(&*mem, guest_addr, size as usize).map_err(|e| {
@@ -635,13 +654,16 @@ where
             "DMA map iova 0x{:x}, gpa 0x{:x}, size 0x{:x}, host_addr 0x{:x}",
             iova, gpa, size, user_addr as u64
         );
+        // vhost-vdpa mappings are either read only or read/write, so a write
+        // only mapping is readable as well.
+        let readonly = !flags.contains(DmaMapFlags::WRITE);
         // SAFETY: get_host_address_range() guarantees that
         // user_addr points to `size` bytes of memory.
         unsafe {
             self.device
                 .lock()
                 .unwrap()
-                .dma_map(iova, size, user_addr, false)
+                .dma_map(iova, size, user_addr, readonly)
                 .map_err(|e| ExternalDmaMappingError::Map {
                     iova,
                     gpa,
