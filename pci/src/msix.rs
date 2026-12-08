@@ -515,13 +515,10 @@ impl MsixCap {
         pba_pci_bar: u8,
         pba_off: u32,
     ) -> Self {
-        assert!(table_size < MAX_MSIX_VECTORS_PER_DEVICE);
-
-        // Set the table size and enable MSI-X.
-        let msg_ctl: u16 = 0x8000u16 + table_size - 1;
+        assert!((1..=MAX_MSIX_VECTORS_PER_DEVICE).contains(&table_size));
 
         MsixCap {
-            msg_ctl,
+            msg_ctl: table_size - 1,
             table: (table_off & 0xffff_fff8u32) | u32::from(table_pci_bar & 0x7u8),
             pba: (pba_off & 0xffff_fff8u32) | u32::from(pba_pci_bar & 0x7u8),
         }
