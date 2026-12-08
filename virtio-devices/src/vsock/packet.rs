@@ -13,7 +13,7 @@
 //!
 //! `VsockPacket` copies the header locally. Contiguous packet data stays in guest memory as a
 //! checked range, so it can be moved with volatile I/O without exposing raw host pointers.
-//! Multi-descriptor TX packets use a local bounce buffer.
+//! Split headers and multi-descriptor buffers use a local bounce buffer.
 
 use std::cmp;
 use std::io::{self, ErrorKind, Read, Write};
@@ -25,7 +25,7 @@ use vm_memory::{
     VolatileMemoryError, WriteVolatile,
 };
 use vm_virtio::AccessPlatform;
-use vm_virtio::checked_descriptor::DescriptorChainExt;
+use vm_virtio::checked_descriptor::{CheckedDescriptor, DescriptorChainExt};
 
 use super::{Result, VsockError, defs};
 use crate::GuestMemory;
@@ -255,23 +255,85 @@ fn vsock_error_to_io(err: &VsockError) -> io::Error {
     io::Error::new(ErrorKind::InvalidInput, err.to_string())
 }
 
-/// The vsock packet, implemented as a wrapper over a virtq descriptor chain:
-/// - the chain head, holding the packet header; and
-/// - (optional) buffer, only present for data packets (VSOCK_OP_RW).
+fn next_checked_desc<M>(
+    desc_chain: &mut DescriptorChain<M>,
+    prev: &CheckedDescriptor,
+    access_platform: Option<&dyn AccessPlatform>,
+    writable: bool,
+) -> Result<Option<CheckedDescriptor>>
+where
+    M: Deref,
+    M::Target: GuestMemoryBackend,
+{
+    if !prev.has_next() {
+        return Ok(None);
+    }
+    let desc = desc_chain
+        .next_checked(access_platform)
+        .map_err(|_| VsockError::GuestMemory)?
+        .ok_or(VsockError::BufDescMissing)?;
+    if desc.is_write_only() != writable {
+        return Err(if writable {
+            VsockError::UnwritableDescriptor
+        } else {
+            VsockError::UnreadableDescriptor
+        });
+    }
+    Ok(Some(desc))
+}
+
+fn read_tx_payload<M>(
+    desc_chain: &mut DescriptorChain<M>,
+    mut cur_desc: Option<CheckedDescriptor>,
+    mut desc_off: usize,
+    total_len: usize,
+    access_platform: Option<&dyn AccessPlatform>,
+) -> Result<PacketBuffer>
+where
+    M: Deref,
+    M::Target: GuestMemoryBackend,
+{
+    let mut owned = vec![0u8; total_len];
+    let mut offset = 0usize;
+
+    while let Some(desc) = cur_desc {
+        let desc_len = desc.len() as usize;
+        if desc_off < desc_len && offset < total_len {
+            let to_copy = cmp::min(desc_len - desc_off, total_len - offset);
+            let addr = desc
+                .addr()
+                .checked_add(desc_off as u64)
+                .ok_or(VsockError::GuestMemory)?;
+            desc_chain
+                .memory()
+                .read_slice(&mut owned[offset..offset + to_copy], addr)
+                .map_err(VsockError::GuestMemoryAccess)?;
+            offset += to_copy;
+        }
+        desc_off = 0;
+        cur_desc = next_checked_desc(desc_chain, &desc, access_platform, false)?;
+    }
+
+    if offset < total_len {
+        return Err(VsockError::BufDescTooSmall);
+    }
+    Ok(PacketBuffer::Owned(owned.into_boxed_slice()))
+}
+
+enum RxDst {
+    ContiguousHdr(GuestAddress),
+    Scatter(Vec<(GuestAddress, usize)>),
+}
+
+/// The vsock packet, implemented as a wrapper over a virtq descriptor chain.
 pub struct VsockPacket {
-    // We still hold the header address in guest memory. We need to write back the modified
-    // header in RX buffers.
-    guest_hdr_addr: GuestAddress,
+    rx_dst: RxDst,
     hdr: [u8; VSOCK_PKT_HDR_SIZE],
     buf: Option<PacketBuffer>,
 }
 
 impl VsockPacket {
     /// Create the packet wrapper from a TX virtq chain head.
-    ///
-    /// The chain head is expected to hold valid packet header data. A following packet buffer
-    /// descriptor can optionally end the chain. Bounds and pointer checks are performed when
-    /// creating the wrapper.
     pub fn from_tx_virtq_head<M>(
         desc_chain: &mut DescriptorChain<M>,
         mem: &GuestMemory,
@@ -287,133 +349,139 @@ impl VsockPacket {
             .ok_or(VsockError::HdrDescMissing)?;
 
         // All buffers in the TX queue must be readable.
-        //
         if head.is_write_only() {
             return Err(VsockError::UnreadableDescriptor);
         }
 
-        // The packet header should fit inside the head descriptor.
-        if head.len() < VSOCK_PKT_HDR_SIZE as u32 {
-            return Err(VsockError::HdrDescTooSmall(head.len()));
+        // Fast path for a single descriptor or a 44-byte header descriptor
+        // followed by a single data descriptor.
+        if head.len() >= VSOCK_PKT_HDR_SIZE as u32
+            && (!head.has_next() || head.len() == VSOCK_PKT_HDR_SIZE as u32)
+        {
+            let guest_hdr_addr = head.addr();
+            let mut hdr = [0u8; VSOCK_PKT_HDR_SIZE];
+            desc_chain
+                .memory()
+                .read_slice(hdr.as_mut_slice(), guest_hdr_addr)
+                .map_err(VsockError::GuestMemoryAccess)?;
+
+            let mut pkt = Self {
+                rx_dst: RxDst::ContiguousHdr(guest_hdr_addr),
+                hdr,
+                buf: None,
+            };
+
+            if pkt.is_empty() {
+                return Ok(pkt);
+            }
+
+            if pkt.len() > defs::MAX_PKT_BUF_SIZE as u32 {
+                return Err(VsockError::InvalidPktLen(pkt.len()));
+            }
+
+            let total_len = pkt.len() as usize;
+
+            if !head.has_next() {
+                let buf_size_in_head = head.len() as usize - VSOCK_PKT_HDR_SIZE;
+                if buf_size_in_head < total_len {
+                    return Err(VsockError::BufDescTooSmall);
+                }
+
+                let buf_addr = head
+                    .addr()
+                    .checked_add(VSOCK_PKT_HDR_SIZE as u64)
+                    .ok_or(VsockError::GuestMemory)?;
+                pkt.buf = Some(PacketBuffer::guest(mem.clone(), buf_addr, total_len)?);
+                return Ok(pkt);
+            }
+
+            let buf_desc = next_checked_desc(desc_chain, &head, access_platform, false)?
+                .ok_or(VsockError::BufDescMissing)?;
+
+            if buf_desc.has_next() {
+                pkt.buf = Some(read_tx_payload(
+                    desc_chain,
+                    Some(buf_desc),
+                    0,
+                    total_len,
+                    access_platform,
+                )?);
+            } else {
+                if (buf_desc.len() as usize) < total_len {
+                    return Err(VsockError::BufDescTooSmall);
+                }
+                pkt.buf = Some(PacketBuffer::guest(
+                    mem.clone(),
+                    buf_desc.addr(),
+                    total_len,
+                )?);
+            }
+
+            return Ok(pkt);
         }
 
-        let guest_hdr_addr = head.addr();
-
-        // To avoid TOCTOU issues when reading/writing the VSock packet header in guest memory,
-        // we need to copy the content of the header in the VMM's memory.
-        // After the copy, the hdr content can be trusted since the guest can't change its
-        // content anymore.
+        // General path supporting headers and payloads split across arbitrary
+        // readable descriptors.
         let mut hdr = [0u8; VSOCK_PKT_HDR_SIZE];
-        desc_chain
-            .memory()
-            .read_slice(hdr.as_mut_slice(), guest_hdr_addr)
-            .map_err(VsockError::GuestMemoryAccess)?;
+        let mut hdr_off = 0usize;
+        let mut cur_desc = Some(head);
+        let mut desc_off = 0usize;
+
+        while hdr_off < VSOCK_PKT_HDR_SIZE {
+            let Some(desc) = cur_desc.as_ref() else {
+                return Err(VsockError::HdrDescTooSmall(hdr_off as u32));
+            };
+            let desc_len = desc.len() as usize;
+            if desc_off < desc_len {
+                let to_copy = cmp::min(desc_len - desc_off, VSOCK_PKT_HDR_SIZE - hdr_off);
+                let addr = desc
+                    .addr()
+                    .checked_add(desc_off as u64)
+                    .ok_or(VsockError::GuestMemory)?;
+                desc_chain
+                    .memory()
+                    .read_slice(&mut hdr[hdr_off..hdr_off + to_copy], addr)
+                    .map_err(VsockError::GuestMemoryAccess)?;
+                hdr_off += to_copy;
+                desc_off += to_copy;
+            }
+            if desc_off == desc_len {
+                let prev = cur_desc.take().unwrap();
+                cur_desc = next_checked_desc(desc_chain, &prev, access_platform, false)?;
+                desc_off = 0;
+            }
+        }
 
         let mut pkt = Self {
-            guest_hdr_addr,
+            rx_dst: RxDst::ContiguousHdr(GuestAddress(0)),
             hdr,
             buf: None,
         };
 
-        // No point looking for a data/buffer descriptor, if the packet is zero-length.
         if pkt.is_empty() {
+            while let Some(desc) = cur_desc {
+                cur_desc = next_checked_desc(desc_chain, &desc, access_platform, false)?;
+            }
             return Ok(pkt);
         }
 
-        // Reject weirdly-sized packets.
-        //
         if pkt.len() > defs::MAX_PKT_BUF_SIZE as u32 {
             return Err(VsockError::InvalidPktLen(pkt.len()));
         }
 
         let total_len = pkt.len() as usize;
-
-        if !head.has_next() {
-            // For small packets, data may be stored in the same descriptor as
-            // the header.
-            let buf_size_in_head = head.len() as usize - VSOCK_PKT_HDR_SIZE;
-            // The descriptor must fit the length advertised by the header.
-            if buf_size_in_head < total_len {
-                return Err(VsockError::BufDescTooSmall);
-            }
-
-            let buf_addr = head
-                .addr()
-                .checked_add(VSOCK_PKT_HDR_SIZE as u64)
-                .ok_or(VsockError::GuestMemory)?;
-            pkt.buf = Some(PacketBuffer::guest(mem.clone(), buf_addr, total_len)?);
-
-            return Ok(pkt);
-        }
-
-        // The packet data starts in the descriptor after the header.
-        let buf_desc = desc_chain
-            .next_checked(access_platform)
-            .map_err(|_| VsockError::GuestMemory)?
-            .ok_or(VsockError::BufDescMissing)?;
-
-        // TX data should be read-only.
-        if buf_desc.is_write_only() {
-            return Err(VsockError::UnreadableDescriptor);
-        }
-
-        if buf_desc.has_next() {
-            // Multiple data descriptors -- copy into a linear buffer.
-            let mut owned = vec![0u8; total_len];
-            let mut offset = 0usize;
-            let mut cur_desc = Some(buf_desc);
-
-            while let Some(desc) = cur_desc {
-                if desc.is_write_only() {
-                    return Err(VsockError::UnreadableDescriptor);
-                }
-
-                let desc_len = desc.len() as usize;
-                if desc_len > 0 && offset < total_len {
-                    let to_copy = cmp::min(desc_len, total_len - offset);
-                    desc_chain
-                        .memory()
-                        .read_slice(&mut owned[offset..offset + to_copy], desc.addr())
-                        .map_err(VsockError::GuestMemoryAccess)?;
-                    offset += to_copy;
-                }
-
-                cur_desc = if desc.has_next() {
-                    Some(
-                        desc_chain
-                            .next_checked(access_platform)
-                            .map_err(|_| VsockError::GuestMemory)?
-                            .ok_or(VsockError::BufDescMissing)?,
-                    )
-                } else {
-                    None
-                };
-            }
-
-            if offset < total_len {
-                return Err(VsockError::BufDescTooSmall);
-            }
-            pkt.buf = Some(PacketBuffer::Owned(owned.into_boxed_slice()));
-        } else {
-            // A single data descriptor can be kept as a guest-memory range.
-            // It still has to fit the length advertised by the header.
-            if (buf_desc.len() as usize) < total_len {
-                return Err(VsockError::BufDescTooSmall);
-            }
-            pkt.buf = Some(PacketBuffer::guest(
-                mem.clone(),
-                buf_desc.addr(),
-                total_len,
-            )?);
-        }
+        pkt.buf = Some(read_tx_payload(
+            desc_chain,
+            cur_desc,
+            desc_off,
+            total_len,
+            access_platform,
+        )?);
 
         Ok(pkt)
     }
 
     /// Create the packet wrapper from an RX virtq chain head.
-    ///
-    /// There must be two descriptors in the chain, both writable: a header descriptor and a data
-    /// descriptor. Bounds and pointer checks are performed when creating the wrapper.
     pub fn from_rx_virtq_head<M>(
         desc_chain: &mut DescriptorChain<M>,
         mem: &GuestMemory,
@@ -429,75 +497,99 @@ impl VsockPacket {
             .ok_or(VsockError::HdrDescMissing)?;
 
         // All RX buffers must be writable.
-        //
         if !head.is_write_only() {
             return Err(VsockError::UnwritableDescriptor);
         }
 
-        // The packet header should fit inside the head descriptor.
-        if head.len() < VSOCK_PKT_HDR_SIZE as u32 {
-            return Err(VsockError::HdrDescTooSmall(head.len()));
-        }
+        // Fast path for a single descriptor holding header plus optional payload.
+        if !head.has_next() && head.len() >= VSOCK_PKT_HDR_SIZE as u32 {
+            let guest_hdr_addr = head.addr();
+            let mut hdr = [0u8; VSOCK_PKT_HDR_SIZE];
+            desc_chain
+                .memory()
+                .read_slice(hdr.as_mut_slice(), guest_hdr_addr)
+                .map_err(VsockError::GuestMemoryAccess)?;
 
-        let guest_hdr_addr = head.addr();
-
-        // To avoid TOCTOU issues when reading/writing the VSock packet header in guest memory,
-        // we need to copy the content of the header in the VMM's memory.
-        // After the copy, the hdr content can be trusted since the guest can't change its
-        // content anymore.
-        let mut hdr = [0u8; VSOCK_PKT_HDR_SIZE];
-        desc_chain
-            .memory()
-            .read_slice(hdr.as_mut_slice(), guest_hdr_addr)
-            .map_err(VsockError::GuestMemoryAccess)?;
-
-        // Prior to Linux v6.3 there are two descriptors
-        let (buf_size, buf_addr) = if head.has_next() {
-            let buf_desc = desc_chain
-                .next_checked(access_platform)
-                .map_err(|_| VsockError::GuestMemory)?
-                .ok_or(VsockError::BufDescMissing)?;
-
-            if !buf_desc.is_write_only() {
-                return Err(VsockError::UnwritableDescriptor);
-            }
-
-            let buf_size = buf_desc.len() as usize;
-
-            // TODO: We still assume that there are at most two descriptors. We should probably
-            // support multi-descriptor RX packets as well, like we do for TX. This means we should
-            // add a function to commit the owned buffer back to guest memory.
-            if buf_desc.has_next() {
-                return Err(VsockError::BufDescTooSmall);
-            }
-
-            if buf_size == 0 {
-                (0, None)
-            } else {
-                (buf_size, Some(buf_desc.addr()))
-            }
-        } else {
-            let buf_size: usize = head.len() as usize - VSOCK_PKT_HDR_SIZE;
-            if buf_size == 0 {
-                (0, None)
+            let buf_size = head.len() as usize - VSOCK_PKT_HDR_SIZE;
+            let buf = if buf_size == 0 {
+                None
             } else {
                 let addr = head
                     .addr()
                     .checked_add(VSOCK_PKT_HDR_SIZE as u64)
                     .ok_or(VsockError::GuestMemory)?;
-                (buf_size, Some(addr))
+                Some(PacketBuffer::guest(mem.clone(), addr, buf_size)?)
+            };
+
+            return Ok(Self {
+                rx_dst: RxDst::ContiguousHdr(guest_hdr_addr),
+                hdr,
+                buf,
+            });
+        }
+
+        let mut segments = Vec::new();
+        let mut total_len = 0usize;
+        let mut cur_desc = if head.has_next() && head.len() == VSOCK_PKT_HDR_SIZE as u32 {
+            let buf_desc = next_checked_desc(desc_chain, &head, access_platform, true)?
+                .ok_or(VsockError::BufDescMissing)?;
+
+            // Fast path for a 44-byte header descriptor and one data descriptor.
+            if !buf_desc.has_next() {
+                let guest_hdr_addr = head.addr();
+                let mut hdr = [0u8; VSOCK_PKT_HDR_SIZE];
+                desc_chain
+                    .memory()
+                    .read_slice(hdr.as_mut_slice(), guest_hdr_addr)
+                    .map_err(VsockError::GuestMemoryAccess)?;
+
+                let buf_size = buf_desc.len() as usize;
+                let buf = if buf_size == 0 {
+                    None
+                } else {
+                    Some(PacketBuffer::guest(mem.clone(), buf_desc.addr(), buf_size)?)
+                };
+
+                return Ok(Self {
+                    rx_dst: RxDst::ContiguousHdr(guest_hdr_addr),
+                    hdr,
+                    buf,
+                });
             }
+
+            segments.push((head.addr(), VSOCK_PKT_HDR_SIZE));
+            total_len = VSOCK_PKT_HDR_SIZE;
+            Some(buf_desc)
+        } else {
+            Some(head)
         };
 
-        let buf = if let Some(addr) = buf_addr {
-            Some(PacketBuffer::guest(mem.clone(), addr, buf_size)?)
-        } else {
+        // General path supporting split headers and multi-descriptor RX payloads.
+        while let Some(desc) = cur_desc {
+            let len = desc.len() as usize;
+            if len > 0 {
+                segments.push((desc.addr(), len));
+                total_len = total_len.saturating_add(len);
+            }
+            cur_desc = next_checked_desc(desc_chain, &desc, access_platform, true)?;
+        }
+
+        if total_len < VSOCK_PKT_HDR_SIZE {
+            return Err(VsockError::HdrDescTooSmall(total_len as u32));
+        }
+
+        let payload_cap = (total_len - VSOCK_PKT_HDR_SIZE).min(defs::MAX_PKT_BUF_SIZE);
+        let buf = if payload_cap == 0 {
             None
+        } else {
+            Some(PacketBuffer::Owned(
+                vec![0u8; payload_cap].into_boxed_slice(),
+            ))
         };
 
         Ok(Self {
-            guest_hdr_addr,
-            hdr,
+            rx_dst: RxDst::Scatter(segments),
+            hdr: [0u8; VSOCK_PKT_HDR_SIZE],
             buf,
         })
     }
@@ -512,13 +604,52 @@ impl VsockPacket {
         self.hdr.as_mut_slice()
     }
 
-    /// Writes the local copy of the packet header to the guest memory.
+    /// Writes the local copy of the packet header, and any bounce-buffered RX
+    /// payload, to guest memory.
     pub fn commit_hdr<M: GuestMemoryBackend>(&mut self, guest_mem: &M) -> Result<()> {
         self.validate_len()?;
+        let pkt_len = self.len() as usize;
 
-        guest_mem
-            .write_slice(self.hdr(), self.guest_hdr_addr)
-            .map_err(VsockError::GuestMemoryAccess)?;
+        match &self.rx_dst {
+            RxDst::ContiguousHdr(addr) => {
+                guest_mem
+                    .write_slice(self.hdr.as_slice(), *addr)
+                    .map_err(VsockError::GuestMemoryAccess)?;
+            }
+            RxDst::Scatter(segments) => {
+                let payload = if pkt_len > 0 {
+                    match &self.buf {
+                        Some(PacketBuffer::Owned(buf)) => &buf[..pkt_len],
+                        _ => return Err(VsockError::PktBufMissing),
+                    }
+                } else {
+                    &[]
+                };
+                let mut seg_idx = 0;
+                let mut seg_off = 0;
+                for mut src in [self.hdr.as_slice(), payload] {
+                    while !src.is_empty() {
+                        let (addr, len) = segments
+                            .get(seg_idx)
+                            .copied()
+                            .ok_or(VsockError::BufDescTooSmall)?;
+                        let to_copy = cmp::min(src.len(), len - seg_off);
+                        let dst_addr = addr
+                            .checked_add(seg_off as u64)
+                            .ok_or(VsockError::GuestMemory)?;
+                        guest_mem
+                            .write_slice(&src[..to_copy], dst_addr)
+                            .map_err(VsockError::GuestMemoryAccess)?;
+                        src = &src[to_copy..];
+                        seg_off += to_copy;
+                        if seg_off == len {
+                            seg_idx += 1;
+                            seg_off = 0;
+                        }
+                    }
+                }
+            }
+        }
 
         Ok(())
     }
@@ -690,7 +821,7 @@ impl VsockPacket {
 #[cfg(test)]
 mod tests {
     use virtio_bindings::virtio_ring::{VRING_DESC_F_NEXT, VRING_DESC_F_WRITE};
-    use virtio_queue::QueueOwnedT;
+    use virtio_queue::{QueueOwnedT, QueueT};
     use vm_memory::GuestAddress;
     use vm_virtio::queue::testing::{VirtQueue as GuestQ, VirtqDesc as GuestQDesc};
 
@@ -769,12 +900,13 @@ mod tests {
             expect_asm_error!(tx, test_ctx, handler_ctx, VsockError::UnreadableDescriptor);
         }
 
-        // Test case: header descriptor has insufficient space to hold the packet header.
+        // Test case: descriptor chain has insufficient space to hold the packet header.
         {
             create_context!(test_ctx, handler_ctx);
             handler_ctx.guest_txvq.dtable[0]
                 .len
                 .set(VSOCK_PKT_HDR_SIZE as u32 - 1);
+            handler_ctx.guest_txvq.dtable[0].flags.set(0);
             expect_asm_error!(tx, test_ctx, handler_ctx, VsockError::HdrDescTooSmall(_));
         }
 
@@ -920,14 +1052,166 @@ mod tests {
             expect_asm_error!(rx, test_ctx, handler_ctx, VsockError::UnwritableDescriptor);
         }
 
-        // Test case: RX descriptor head cannot fit the entire packet header.
+        // Test case: RX descriptor chain cannot fit the entire packet header.
         {
             create_context!(test_ctx, handler_ctx);
             handler_ctx.guest_rxvq.dtable[0]
                 .len
                 .set(VSOCK_PKT_HDR_SIZE as u32 - 1);
+            handler_ctx.guest_rxvq.dtable[0]
+                .flags
+                .set(VRING_DESC_F_WRITE.try_into().unwrap());
             expect_asm_error!(rx, test_ctx, handler_ctx, VsockError::HdrDescTooSmall(_));
         }
+    }
+
+    #[test]
+    fn test_arbitrary_tx_and_rx_descriptor_layouts() {
+        const QSIZE: u16 = 8;
+        let next = u16::try_from(VRING_DESC_F_NEXT).unwrap();
+        let write = u16::try_from(VRING_DESC_F_WRITE).unwrap();
+        let test_ctx = TestContext::new();
+        let guest_vq = GuestQ::new(GuestAddress(0x0060_0000), &*test_ctx.map, QSIZE);
+        let mut queue = guest_vq.create_queue();
+
+        // Split TX header (20 + 24 bytes) plus payload in a third descriptor.
+        let mut hdr = [0u8; VSOCK_PKT_HDR_SIZE];
+        hdr[HDROFF_LEN..HDROFF_LEN + 4].copy_from_slice(&12u32.to_le_bytes());
+        hdr[HDROFF_SRC_PORT..HDROFF_SRC_PORT + 4].copy_from_slice(&42u32.to_le_bytes());
+        test_ctx
+            .map
+            .write_slice(&hdr[..20], GuestAddress(0x0061_0000))
+            .unwrap();
+        test_ctx
+            .map
+            .write_slice(&hdr[20..], GuestAddress(0x0061_1000))
+            .unwrap();
+        test_ctx
+            .map
+            .write_slice(b"hello world!", GuestAddress(0x0061_2000))
+            .unwrap();
+        guest_vq.dtable[0].set(0x0061_0000, 20, next, 1);
+        guest_vq.dtable[1].set(0x0061_1000, 24, next, 2);
+        guest_vq.dtable[2].set(0x0061_2000, 12, 0, 0);
+        guest_vq.avail.ring[0].set(0);
+        guest_vq.avail.idx.set(1);
+
+        let pkt = VsockPacket::from_tx_virtq_head(
+            &mut queue.pop_descriptor_chain(&*test_ctx.map).unwrap(),
+            &test_ctx.mem,
+            None,
+        )
+        .unwrap();
+        assert_eq!(pkt.src_port(), 42);
+        assert_eq!(pkt.len(), 12);
+        let mut out = [0u8; 12];
+        pkt.copy_buf_to_slice(0, &mut out).unwrap();
+        assert_eq!(&out, b"hello world!");
+
+        // TX header plus partial payload in head descriptor, remaining payload in next.
+        let mut head_bytes = hdr.to_vec();
+        head_bytes.extend_from_slice(b"hello ");
+        test_ctx
+            .map
+            .write_slice(&head_bytes, GuestAddress(0x0061_3000))
+            .unwrap();
+        test_ctx
+            .map
+            .write_slice(b"world!", GuestAddress(0x0061_4000))
+            .unwrap();
+        guest_vq.dtable[0].set(0x0061_3000, head_bytes.len() as u32, next, 1);
+        guest_vq.dtable[1].set(0x0061_4000, 6, 0, 0);
+        guest_vq.avail.ring[1].set(0);
+        guest_vq.avail.idx.set(2);
+
+        let pkt = VsockPacket::from_tx_virtq_head(
+            &mut queue.pop_descriptor_chain(&*test_ctx.map).unwrap(),
+            &test_ctx.mem,
+            None,
+        )
+        .unwrap();
+        pkt.copy_buf_to_slice(0, &mut out).unwrap();
+        assert_eq!(&out, b"hello world!");
+
+        // Split RX header (16 + 28 bytes) and payload scattered over two more descriptors.
+        guest_vq.dtable[0].set(0x0062_0000, 16, write | next, 1);
+        guest_vq.dtable[1].set(0x0062_1000, 28 + 5, write | next, 2);
+        guest_vq.dtable[2].set(0x0062_2000, 7, write, 0);
+        guest_vq.avail.ring[2].set(0);
+        guest_vq.avail.idx.set(3);
+
+        let mut pkt = VsockPacket::from_rx_virtq_head(
+            &mut queue.pop_descriptor_chain(&*test_ctx.map).unwrap(),
+            &test_ctx.mem,
+            None,
+        )
+        .unwrap();
+        assert_eq!(pkt.buf_capacity(), Some(12));
+        pkt.set_src_port(77).set_len(12);
+        pkt.copy_buf_from_slice(0, b"scatter-rx!!").unwrap();
+        pkt.commit_hdr(&*test_ctx.map).unwrap();
+
+        let mut got_hdr = [0u8; VSOCK_PKT_HDR_SIZE];
+        test_ctx
+            .map
+            .read_slice(&mut got_hdr[..16], GuestAddress(0x0062_0000))
+            .unwrap();
+        test_ctx
+            .map
+            .read_slice(&mut got_hdr[16..], GuestAddress(0x0062_1000))
+            .unwrap();
+        assert_eq!(got_hdr, pkt.hdr());
+
+        let mut got_payload = [0u8; 12];
+        test_ctx
+            .map
+            .read_slice(&mut got_payload[..5], GuestAddress(0x0062_1000 + 28))
+            .unwrap();
+        test_ctx
+            .map
+            .read_slice(&mut got_payload[5..], GuestAddress(0x0062_2000))
+            .unwrap();
+        assert_eq!(&got_payload, b"scatter-rx!!");
+
+        // 3-descriptor RX chain (44-byte header + 2 payload descriptors).
+        guest_vq.dtable[0].set(0x0062_3000, VSOCK_PKT_HDR_SIZE as u32, write | next, 1);
+        guest_vq.dtable[1].set(0x0062_4000, 4, write | next, 2);
+        guest_vq.dtable[2].set(0x0062_5000, 4, write, 0);
+        guest_vq.avail.ring[3].set(0);
+        guest_vq.avail.idx.set(4);
+        let mut pkt = VsockPacket::from_rx_virtq_head(
+            &mut queue.pop_descriptor_chain(&*test_ctx.map).unwrap(),
+            &test_ctx.mem,
+            None,
+        )
+        .unwrap();
+        pkt.set_len(8);
+        pkt.copy_buf_from_slice(0, b"abcdefgh").unwrap();
+        pkt.commit_hdr(&*test_ctx.map).unwrap();
+        let mut part = [0u8; 4];
+        test_ctx
+            .map
+            .read_slice(&mut part, GuestAddress(0x0062_4000))
+            .unwrap();
+        assert_eq!(&part, b"abcd");
+        test_ctx
+            .map
+            .read_slice(&mut part, GuestAddress(0x0062_5000))
+            .unwrap();
+        assert_eq!(&part, b"efgh");
+
+        // 3-descriptor RX chain rejects a read-only trailing descriptor.
+        guest_vq.dtable[2].set(0x0062_5000, 4, 0, 0);
+        guest_vq.avail.ring[4].set(0);
+        guest_vq.avail.idx.set(5);
+        assert!(matches!(
+            VsockPacket::from_rx_virtq_head(
+                &mut queue.pop_descriptor_chain(&*test_ctx.map).unwrap(),
+                &test_ctx.mem,
+                None,
+            ),
+            Err(VsockError::UnwritableDescriptor)
+        ));
     }
 
     #[test]

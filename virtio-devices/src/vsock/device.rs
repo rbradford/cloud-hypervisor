@@ -625,6 +625,7 @@ mod tests {
     use std::sync::atomic::AtomicU8;
 
     use libc::EFD_NONBLOCK;
+    use virtio_bindings::virtio_ring::VRING_DESC_F_WRITE;
 
     use super::super::tests::{NoopVirtioInterrupt, TestContext};
     use super::super::*;
@@ -783,8 +784,9 @@ mod tests {
             let test_ctx = TestContext::new();
             let mut ctx = test_ctx.create_epoll_handler_context();
 
-            // Invalidate the packet header descriptor, by setting its length to 0.
+            // Invalidate the packet header descriptor chain by making it empty.
             ctx.guest_txvq.dtable[0].len.set(0);
+            ctx.guest_txvq.dtable[0].flags.set(0);
             ctx.signal_txq_event();
 
             // The available descriptor should have been consumed, but no packet should have
@@ -851,8 +853,11 @@ mod tests {
             let test_ctx = TestContext::new();
             let mut ctx = test_ctx.create_epoll_handler_context();
 
-            // Invalidate the packet header descriptor, by setting its length to 0.
+            // Invalidate the packet header descriptor chain by making it empty.
             ctx.guest_rxvq.dtable[0].len.set(0);
+            ctx.guest_rxvq.dtable[0]
+                .flags
+                .set(VRING_DESC_F_WRITE as u16);
 
             // The chain should've been processed, without employing the backend.
             ctx.handler.process_rx().unwrap();
