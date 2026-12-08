@@ -169,4 +169,28 @@ pub trait InterruptSourceGroup: Send + Sync {
 
     /// Set the interrupt group GSI routing table.
     fn set_gsi(&self) -> Result<()>;
+
+    /// Register an [`EventFd`] to be signalled on EOI for level triggered
+    /// interrupts.
+    ///
+    /// Returns `Ok(true)` if the interrupt controller delivers EOI
+    /// notifications in userspace and registered the notifier, or `Ok(false)`
+    /// otherwise.
+    fn register_eoi_notifier(
+        &self,
+        _index: InterruptIndex,
+        _eventfd: Arc<EventFd>,
+    ) -> Result<bool> {
+        Ok(false)
+    }
+
+    /// Unregister an EOI [`EventFd`] registered via
+    /// [`Self::register_eoi_notifier`].
+    fn unregister_eoi_notifier(
+        &self,
+        _index: InterruptIndex,
+        _eventfd: &Arc<EventFd>,
+    ) -> Result<()> {
+        Ok(())
+    }
 }

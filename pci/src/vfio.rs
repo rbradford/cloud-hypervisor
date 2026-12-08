@@ -117,6 +117,8 @@ pub enum VfioPciError {
         #[source]
         source: iommufd_ioctls::IommufdError,
     },
+    #[error("Failed to create INTx resample eventfd")]
+    CreateResampleEventFd(#[source] io::Error),
     #[error("Failed to enable INTx")]
     EnableIntx(#[source] VfioError),
     #[error("Failed to enable MSI")]
@@ -195,6 +197,19 @@ struct IntxState {
 pub(crate) struct VfioIntx {
     interrupt_source_group: Arc<dyn InterruptSourceGroup>,
     enabled: bool,
+    resample_fd: Option<Arc<EventFd>>,
+}
+
+impl Drop for VfioIntx {
+    fn drop(&mut self) {
+        if let Some(resample_fd) = self.resample_fd.take()
+            && let Err(e) = self
+                .interrupt_source_group
+                .unregister_eoi_notifier(0, &resample_fd)
+        {
+            error!("Could not unregister INTx EOI notifier: {e}");
+        }
+    }
 }
 
 #[derive(Serialize, Deserialize)]
@@ -364,6 +379,12 @@ impl Interrupt {
         }
 
         false
+    }
+
+    fn intx_needs_bar_unmask(&self) -> bool {
+        self.intx
+            .as_ref()
+            .is_some_and(|intx| intx.enabled && intx.resample_fd.is_none())
     }
 }
 
@@ -799,6 +820,10 @@ pub(crate) trait Vfio: Send + Sync {
         unimplemented!()
     }
 
+    fn set_irq_resample_fd(&self, _irq_index: u32, _event_fd: &EventFd) -> Result<(), VfioError> {
+        unimplemented!()
+    }
+
     fn migration_flags(&self) -> Result<Option<u64>, VfioError> {
         Ok(None)
     }
@@ -891,6 +916,12 @@ impl Vfio for VfioDeviceWrapper {
     fn unmask_irq(&self, irq_index: u32) -> Result<(), VfioError> {
         self.device
             .unmask_irq(irq_index)
+            .map_err(VfioError::KernelVfio)
+    }
+
+    fn set_irq_resample_fd(&self, irq_index: u32, event_fd: &EventFd) -> Result<(), VfioError> {
+        self.device
+            .set_irq_resample_fd(irq_index, vec![event_fd])
             .map_err(VfioError::KernelVfio)
     }
 
@@ -1872,9 +1903,37 @@ impl VfioCommon {
                     source: e,
                 }
             })? {
+                let resample_fd = Arc::new(
+                    EventFd::new(libc::EFD_NONBLOCK)
+                        .map_err(VfioPciError::CreateResampleEventFd)?,
+                );
                 self.vfio_wrapper
                     .enable_irq(VFIO_PCI_INTX_IRQ_INDEX, 0, &[Some(&eventfd)])
                     .map_err(VfioPciError::EnableIntx)?;
+
+                if intx
+                    .interrupt_source_group
+                    .register_eoi_notifier(0, Arc::clone(&resample_fd))
+                    .unwrap_or(false)
+                {
+                    match self
+                        .vfio_wrapper
+                        .set_irq_resample_fd(VFIO_PCI_INTX_IRQ_INDEX, &resample_fd)
+                    {
+                        Ok(()) => intx.resample_fd = Some(resample_fd),
+                        Err(e) => {
+                            if let Err(unreg_err) = intx
+                                .interrupt_source_group
+                                .unregister_eoi_notifier(0, &resample_fd)
+                            {
+                                error!("Could not unregister INTx EOI notifier: {unreg_err}");
+                            }
+                            warn!(
+                                "Failed setting INTx resample fd, falling back to BAR unmasking: {e}"
+                            );
+                        }
+                    }
+                }
 
                 intx.enabled = true;
             } else {
@@ -1892,6 +1951,13 @@ impl VfioCommon {
         if let Some(intx) = &mut self.interrupt.intx
             && intx.enabled
         {
+            if let Some(resample_fd) = intx.resample_fd.take()
+                && let Err(e) = intx
+                    .interrupt_source_group
+                    .unregister_eoi_notifier(0, &resample_fd)
+            {
+                error!("Could not unregister INTx EOI notifier: {e}");
+            }
             if let Err(e) = self.vfio_wrapper.disable_irq(VFIO_PCI_INTX_IRQ_INDEX) {
                 error!("Could not disable INTx: {e}");
             } else {
@@ -2038,6 +2104,7 @@ impl VfioCommon {
             self.interrupt.intx = Some(VfioIntx {
                 interrupt_source_group,
                 enabled: false,
+                resample_fd: None,
             });
 
             self.enable_intx()?;
@@ -2128,10 +2195,9 @@ impl VfioCommon {
             }
         }
 
-        // INTx EOI
-        // The guest reading from the BAR potentially means the interrupt has
-        // been received and can be acknowledged.
-        if self.interrupt.intx_in_use()
+        // INTx EOI fallback when the interrupt controller has no userspace EOI
+        // notifier.
+        if self.interrupt.intx_needs_bar_unmask()
             && let Err(e) = self.vfio_wrapper.unmask_irq(VFIO_PCI_INTX_IRQ_INDEX)
         {
             error!("Failed unmasking INTx IRQ: {e}");
@@ -2182,10 +2248,9 @@ impl VfioCommon {
             }
         }
 
-        // INTx EOI
-        // The guest writing to the BAR potentially means the interrupt has
-        // been received and can be acknowledged.
-        if self.interrupt.intx_in_use()
+        // INTx EOI fallback when the interrupt controller has no userspace EOI
+        // notifier.
+        if self.interrupt.intx_needs_bar_unmask()
             && let Err(e) = self.vfio_wrapper.unmask_irq(VFIO_PCI_INTX_IRQ_INDEX)
         {
             error!("Failed unmasking INTx IRQ: {e}");
@@ -2415,6 +2480,7 @@ impl VfioCommon {
             self.interrupt.intx = Some(VfioIntx {
                 interrupt_source_group,
                 enabled: false,
+                resample_fd: None,
             });
 
             if intx.enabled {
@@ -4237,6 +4303,7 @@ mod tests {
                         .interrupt_source_group,
                 ),
                 enabled: intx_enabled,
+                resample_fd: None,
             });
             *vfio.fail_at.lock().unwrap() = Some(0);
             let ctl = 0xc000u16.to_le_bytes();

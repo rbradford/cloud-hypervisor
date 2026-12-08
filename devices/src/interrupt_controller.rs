@@ -3,6 +3,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0 AND BSD-3-Clause
 
+use std::sync::Arc;
 use std::{io, result};
 
 #[cfg(target_arch = "aarch64")]
@@ -61,4 +62,8 @@ pub trait InterruptController: Send {
     #[cfg(target_arch = "x86_64")]
     fn end_of_interrupt(&mut self, vec: u8);
     fn notifier(&self, irq: usize) -> io::Result<Option<EventFd>>;
+    fn register_eoi_notifier(&mut self, _irq: usize, _eventfd: Arc<EventFd>) -> bool {
+        false
+    }
+    fn unregister_eoi_notifier(&mut self, _irq: usize, _eventfd: &Arc<EventFd>) {}
 }

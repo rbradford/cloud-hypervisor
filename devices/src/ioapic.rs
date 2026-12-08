@@ -10,7 +10,7 @@
 // See https://pdos.csail.mit.edu/6.828/2016/readings/ia32/ioapic.pdf for a specification.
 
 use std::sync::{Arc, Barrier};
-use std::{io, mem, result};
+use std::{array, io, mem, result};
 
 use log::{debug, error, trace};
 use serde::{Deserialize, Serialize};
@@ -132,6 +132,7 @@ pub struct Ioapic {
     reg_entries: [RedirectionTableEntry; NUM_IOAPIC_PINS],
     used_entries: [bool; NUM_IOAPIC_PINS],
     level_pending: [bool; NUM_IOAPIC_PINS],
+    eoi_notifiers: [Vec<Arc<EventFd>>; NUM_IOAPIC_PINS],
     apic_address: GuestAddress,
     interrupt_source_group: Arc<dyn InterruptSourceGroup>,
 }
@@ -233,6 +234,7 @@ impl Ioapic {
             reg_entries,
             used_entries,
             level_pending,
+            eoi_notifiers: array::from_fn(|_| Vec::new()),
             apic_address,
             interrupt_source_group,
         };
@@ -426,6 +428,11 @@ impl InterruptController for Ioapic {
                 {
                     error!("Failed redelivering IOAPIC pin {i}: {e}");
                 }
+                for notifier in &self.eoi_notifiers[i] {
+                    if let Err(e) = notifier.write(1) {
+                        error!("Failed signalling IOAPIC EOI notifier for pin {i}: {e}");
+                    }
+                }
             }
         }
     }
@@ -459,6 +466,22 @@ impl InterruptController for Ioapic {
     fn notifier(&self, irq: usize) -> io::Result<Option<EventFd>> {
         self.interrupt_source_group.notifier(irq as InterruptIndex)
     }
+
+    fn register_eoi_notifier(&mut self, irq: usize, eventfd: Arc<EventFd>) -> bool {
+        let Some(notifiers) = self.eoi_notifiers.get_mut(irq) else {
+            return false;
+        };
+        if !notifiers.iter().any(|fd| Arc::ptr_eq(fd, &eventfd)) {
+            notifiers.push(eventfd);
+        }
+        true
+    }
+
+    fn unregister_eoi_notifier(&mut self, irq: usize, eventfd: &Arc<EventFd>) {
+        if let Some(notifiers) = self.eoi_notifiers.get_mut(irq) {
+            notifiers.retain(|fd| !Arc::ptr_eq(fd, eventfd));
+        }
+    }
 }
 
 impl Snapshottable for Ioapic {
@@ -474,3 +497,91 @@ impl Snapshottable for Ioapic {
 impl Pausable for Ioapic {}
 impl Transportable for Ioapic {}
 impl Migratable for Ioapic {}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+
+    struct TestGroup {
+        triggers: Arc<AtomicUsize>,
+    }
+
+    impl InterruptSourceGroup for TestGroup {
+        fn trigger(&self, _index: InterruptIndex) -> io::Result<()> {
+            self.triggers.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+
+        fn notifier(&self, _index: InterruptIndex) -> io::Result<Option<EventFd>> {
+            Ok(None)
+        }
+
+        fn update(
+            &self,
+            _index: InterruptIndex,
+            _config: InterruptSourceConfig,
+            _masked: bool,
+            _set_gsi: bool,
+        ) -> io::Result<()> {
+            Ok(())
+        }
+
+        fn set_gsi(&self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    struct TestManager {
+        triggers: Arc<AtomicUsize>,
+    }
+
+    impl InterruptManager for TestManager {
+        type GroupConfig = MsiIrqGroupConfig;
+
+        fn create_group(
+            &self,
+            _config: MsiIrqGroupConfig,
+        ) -> io::Result<Arc<dyn InterruptSourceGroup>> {
+            Ok(Arc::new(TestGroup {
+                triggers: Arc::clone(&self.triggers),
+            }))
+        }
+    }
+
+    #[test]
+    fn eoi_notifies_resampler_and_redelivers_pending_level() {
+        let triggers = Arc::new(AtomicUsize::new(0));
+        let manager = TestManager {
+            triggers: Arc::clone(&triggers),
+        };
+        let mut ioapic =
+            Ioapic::new("ioapic".into(), GuestAddress(0xfee0_0000), &manager, None).unwrap();
+
+        // Program pin 5 as unmasked, level triggered, vector 0x45.
+        let pin = 5usize;
+        let rte_low = (IOWIN_OFF + pin as u8 * IOWIN_SCALE) as u32;
+        ioapic.write(0, IOREGSEL_OFF.into(), &rte_low.to_le_bytes());
+        let val: u32 = (u32::from(TriggerMode::Level as u8) << 15) | 0x45;
+        ioapic.write(0, IOWIN_OFF.into(), &val.to_le_bytes());
+
+        let resample = Arc::new(EventFd::new(libc::EFD_NONBLOCK).unwrap());
+        assert!(ioapic.register_eoi_notifier(pin, Arc::clone(&resample)));
+
+        // First pulse delivers immediately while the second is latched until EOI.
+        ioapic.service_irq(pin).unwrap();
+        ioapic.service_irq(pin).unwrap();
+        assert_eq!(triggers.load(Ordering::SeqCst), 1);
+
+        // EOI redelivers the latched pulse and signals the resampler.
+        ioapic.end_of_interrupt(0x45);
+        assert_eq!(triggers.load(Ordering::SeqCst), 2);
+        assert_eq!(resample.read().unwrap(), 1);
+
+        // Unregistering stops further EOI signals.
+        ioapic.unregister_eoi_notifier(pin, &resample);
+        ioapic.end_of_interrupt(0x45);
+        resample.read().unwrap_err();
+    }
+}

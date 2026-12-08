@@ -337,6 +337,26 @@ impl InterruptSourceGroup for LegacyUserspaceInterruptGroup {
     fn notifier(&self, _index: InterruptIndex) -> Result<Option<EventFd>> {
         self.ioapic.lock().unwrap().notifier(self.irq as usize)
     }
+
+    fn register_eoi_notifier(&self, _index: InterruptIndex, eventfd: Arc<EventFd>) -> Result<bool> {
+        Ok(self
+            .ioapic
+            .lock()
+            .unwrap()
+            .register_eoi_notifier(self.irq as usize, eventfd))
+    }
+
+    fn unregister_eoi_notifier(
+        &self,
+        _index: InterruptIndex,
+        eventfd: &Arc<EventFd>,
+    ) -> Result<()> {
+        self.ioapic
+            .lock()
+            .unwrap()
+            .unregister_eoi_notifier(self.irq as usize, eventfd);
+        Ok(())
+    }
 }
 
 pub struct LegacyUserspaceInterruptManager {

@@ -340,6 +340,21 @@ impl Vfio for VfioUserClientWrapper {
             )
             .map_err(VfioError::VfioUser)
     }
+
+    fn set_irq_resample_fd(&self, irq_index: u32, event_fd: &EventFd) -> Result<(), VfioError> {
+        info!("Setting IRQ resample fd {irq_index:x}");
+        self.client
+            .lock()
+            .unwrap()
+            .set_irqs(
+                irq_index,
+                VFIO_IRQ_SET_DATA_EVENTFD | VFIO_IRQ_SET_ACTION_UNMASK,
+                0,
+                1,
+                &[event_fd.as_raw_fd()],
+            )
+            .map_err(VfioError::VfioUser)
+    }
 }
 
 impl PciDevice for VfioUserPciDevice {
