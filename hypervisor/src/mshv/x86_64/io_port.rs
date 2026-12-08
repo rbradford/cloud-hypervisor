@@ -16,8 +16,8 @@ use mshv_ioctls::set_registers_64;
 use super::MshvSegmentRegister;
 use crate::arch::emulator::PlatformEmulator;
 use crate::arch::x86::emulator::{
-    CpuStateManager, EmulatorCpuState, advance_string_op_index, string_op_backwards,
-    string_op_repeat_count,
+    CpuStateManager, EmulatorCpuState, MAX_STRING_OP_ITERATIONS, advance_string_op_index,
+    string_op_backwards, string_op_repeat_count,
 };
 use crate::cpu;
 use crate::mshv::MshvVcpu;
@@ -140,7 +140,7 @@ impl MshvVcpu {
         let rep_prefix = Self::io_port_has_rep(info);
         let port = info.port_number;
         let backwards = string_op_backwards(info.header.rflags);
-        let mut count = string_op_repeat_count(rep_prefix, info.rcx);
+        let mut count = string_op_repeat_count(rep_prefix, info.rcx).min(MAX_STRING_OP_ITERATIONS);
         let mut rcx = info.rcx;
         let mut rsi = info.rsi;
         let mut rdi = info.rdi;
@@ -170,8 +170,10 @@ impl MshvVcpu {
             count -= 1;
         }
 
+        let advance_rip = !rep_prefix || rcx == 0;
         self.advance_rip_update_string_io_regs(
             info,
+            advance_rip,
             rep_prefix.then_some(rcx),
             is_write.then_some(rsi),
             (!is_write).then_some(rdi),
@@ -235,11 +237,16 @@ impl MshvVcpu {
     fn advance_rip_update_string_io_regs(
         &self,
         info: &hv_x64_io_port_intercept_message,
+        advance_rip: bool,
         rcx: Option<u64>,
         rsi: Option<u64>,
         rdi: Option<u64>,
     ) -> cpu::Result<()> {
-        let rip = info.header.rip + info.header.instruction_length() as u64;
+        let rip = if advance_rip {
+            info.header.rip + info.header.instruction_length() as u64
+        } else {
+            info.header.rip
+        };
 
         if let Some(reg_page) = self.fd.get_vp_reg_page() {
             let vp_reg_page = reg_page.0;

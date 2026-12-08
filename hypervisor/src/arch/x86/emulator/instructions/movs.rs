@@ -21,7 +21,7 @@ macro_rules! movs {
             insn: &Instruction,
             state: &mut T,
             platform: &mut dyn PlatformEmulator<CpuState = T>,
-        ) -> Result<(), EmulationError> {
+        ) -> Result<EmulateStatus, EmulationError> {
             let (count_reg, src_reg, dst_reg, addr_mask) = string_op_regs(insn)?;
             let rcx = if insn.has_rep_prefix() {
                 state
@@ -30,10 +30,12 @@ macro_rules! movs {
             } else {
                 0
             };
-            let mut count = string_op_repeat_count(insn.has_rep_prefix(), rcx);
-            if count == 0 {
-                return Ok(());
+            let total_count = string_op_repeat_count(insn.has_rep_prefix(), rcx);
+            if total_count == 0 {
+                return Ok(EmulateStatus::Completed);
             }
+            let batch = total_count.min(MAX_STRING_OP_ITERATIONS);
+            let mut count = batch;
 
             let mut rsi = state
                 .read_reg(src_reg)
@@ -77,12 +79,16 @@ macro_rules! movs {
                 .write_reg(dst_reg, rdi)
                 .map_err(|e| EmulationError::InvalidOperand(anyhow!(e)))?;
             if insn.has_rep_prefix() {
+                let remaining = rcx - batch;
                 state
-                    .write_reg(count_reg, 0)
+                    .write_reg(count_reg, remaining)
                     .map_err(|e| EmulationError::InvalidOperand(anyhow!(e)))?;
+                if remaining > 0 {
+                    return Ok(EmulateStatus::Repeat);
+                }
             }
 
-            Ok(())
+            Ok(EmulateStatus::Completed)
         }
     };
 }
@@ -349,5 +355,34 @@ mod tests {
         let mut data = [0u8; 1];
         vmm.read_memory(0x18, &mut data).unwrap();
         assert_eq!(0x55, data[0]);
+    }
+
+    #[test]
+    fn test_rep_movsb_caps_iterations_per_exit() {
+        let ip: u64 = 0x1000;
+        let insn = [0xf3, 0xa4]; // rep movsb
+        let count = MAX_STRING_OP_ITERATIONS + 5;
+        let mut vmm = MockVmm::new(
+            ip,
+            vec![
+                (Register::RCX, count),
+                (Register::RSI, 0),
+                (Register::RDI, 0x1000),
+            ],
+            None,
+        );
+
+        vmm.emulate_first_insn(0, &insn).unwrap();
+        let state = vmm.cpu_state(0).unwrap();
+        assert_eq!(state.ip(), ip);
+        assert_eq!(state.read_reg(Register::RCX).unwrap(), 5);
+        assert_eq!(
+            state.read_reg(Register::RSI).unwrap(),
+            MAX_STRING_OP_ITERATIONS
+        );
+        assert_eq!(
+            state.read_reg(Register::RDI).unwrap(),
+            0x1000 + MAX_STRING_OP_ITERATIONS
+        );
     }
 }

@@ -17,6 +17,8 @@ pub(super) mod movs;
 pub(super) mod or;
 pub(super) mod stos;
 
+pub const MAX_STRING_OP_ITERATIONS: u64 = 1024;
+
 pub fn string_op_repeat_count(has_rep_prefix: bool, rcx: u64) -> u64 {
     if has_rep_prefix { rcx } else { 1 }
 }
@@ -194,13 +196,19 @@ fn memory_operand_address<T: CpuStateManager>(
     state.linearize(insn.memory_segment(), address, write)
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum EmulateStatus {
+    Completed,
+    Repeat,
+}
+
 pub(super) trait InstructionHandler<T: CpuStateManager> {
     fn emulate(
         &self,
         insn: &Instruction,
         state: &mut T,
         platform: &mut dyn PlatformEmulator<CpuState = T>,
-    ) -> Result<(), EmulationError>;
+    ) -> Result<EmulateStatus, EmulationError>;
 }
 
 #[cfg(test)]

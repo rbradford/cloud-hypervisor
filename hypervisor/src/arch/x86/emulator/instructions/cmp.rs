@@ -53,7 +53,7 @@ macro_rules! cmp_rm_r {
             insn: &Instruction,
             state: &mut T,
             platform: &mut dyn PlatformEmulator<CpuState = T>,
-        ) -> Result<(), EmulationError> {
+        ) -> Result<EmulateStatus, EmulationError> {
             let op0_value = get_op(&insn, 0, size_of::<$bound>(), state, platform)
                 .map_err(EmulationError::PlatformEmulationError)?;
             let op1_value = get_op(&insn, 1, size_of::<$bound>(), state, platform)
@@ -63,7 +63,7 @@ macro_rules! cmp_rm_r {
 
             state.set_flags((state.flags() & !FLAGS_MASK) | cpazso);
 
-            Ok(())
+            Ok(EmulateStatus::Completed)
         }
     };
 }
@@ -75,7 +75,7 @@ macro_rules! cmp_r_rm {
             insn: &Instruction,
             state: &mut T,
             platform: &mut dyn PlatformEmulator<CpuState = T>,
-        ) -> Result<(), EmulationError> {
+        ) -> Result<EmulateStatus, EmulationError> {
             let op0_value = get_op(&insn, 0, size_of::<$bound>(), state, platform)
                 .map_err(EmulationError::PlatformEmulationError)?;
             let op1_value = get_op(&insn, 1, size_of::<$bound>(), state, platform)
@@ -85,7 +85,7 @@ macro_rules! cmp_r_rm {
 
             state.set_flags((state.flags() & !FLAGS_MASK) | cpazso);
 
-            Ok(())
+            Ok(EmulateStatus::Completed)
         }
     };
 }
@@ -97,7 +97,7 @@ macro_rules! cmp_rm_imm {
             insn: &Instruction,
             state: &mut T,
             platform: &mut dyn PlatformEmulator<CpuState = T>,
-        ) -> Result<(), EmulationError> {
+        ) -> Result<EmulateStatus, EmulationError> {
             let op0_value = get_op(&insn, 0, size_of::<$bound>(), state, platform)
                 .map_err(EmulationError::PlatformEmulationError)?;
             let op1_value = get_op(&insn, 1, size_of::<$imm>(), state, platform)
@@ -107,7 +107,7 @@ macro_rules! cmp_rm_imm {
 
             state.set_flags((state.flags() & !FLAGS_MASK) | cpazso);
 
-            Ok(())
+            Ok(EmulateStatus::Completed)
         }
     };
 }

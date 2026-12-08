@@ -18,7 +18,9 @@ use crate::arch::x86::{
 
 #[macro_use]
 mod instructions;
-pub use instructions::{advance_string_op_index, string_op_backwards, string_op_repeat_count};
+pub use instructions::{
+    MAX_STRING_OP_ITERATIONS, advance_string_op_index, string_op_backwards, string_op_repeat_count,
+};
 
 /// x86 CPU modes
 #[derive(Debug, PartialEq, Eq)]
@@ -586,7 +588,7 @@ impl<T: CpuStateManager> Emulator<'_, T> {
             }
 
             // Emulate the decoded instruction
-            Emulator::get_handler(insn.code())
+            let status = Emulator::get_handler(insn.code())
                 .ok_or_else(|| {
                     EmulationError::UnsupportedInstruction(anyhow!(
                         "{:?} {:x?}",
@@ -600,6 +602,11 @@ impl<T: CpuStateManager> Emulator<'_, T> {
                     insn.code(),
                     insn_stream
                 ))?;
+
+            if status == EmulateStatus::Repeat {
+                state.set_ip(last_decoded_ip);
+                return Ok(state);
+            }
 
             last_decoded_ip = decoder.ip();
             num_insn_emulated += 1;

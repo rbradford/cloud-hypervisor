@@ -37,7 +37,7 @@ macro_rules! or_rm_r {
             insn: &Instruction,
             state: &mut T,
             platform: &mut dyn PlatformEmulator<CpuState = T>,
-        ) -> Result<(), EmulationError> {
+        ) -> Result<EmulateStatus, EmulationError> {
             let src_reg_value = get_op(&insn, 1, size_of::<$bound>(), state, platform)
                 .map_err(EmulationError::PlatformEmulationError)?;
 
@@ -52,7 +52,7 @@ macro_rules! or_rm_r {
             let pzs = calc_rflags_pzs(result, size_of::<$bound>());
             state.set_flags((state.flags() & !FLAGS_MASK) | pzs);
 
-            Ok(())
+            Ok(EmulateStatus::Completed)
         }
     };
 }

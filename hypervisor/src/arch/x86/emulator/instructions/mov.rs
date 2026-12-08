@@ -21,7 +21,7 @@ macro_rules! mov_rm_r {
             insn: &Instruction,
             state: &mut T,
             platform: &mut dyn PlatformEmulator<CpuState = T>,
-        ) -> Result<(), EmulationError> {
+        ) -> Result<EmulateStatus, EmulationError> {
             let src_reg_value = get_op(&insn, 1, size_of::<$bound>(), state, platform)
                 .map_err(EmulationError::PlatformEmulationError)?;
 
@@ -35,7 +35,7 @@ macro_rules! mov_rm_r {
             )
             .map_err(EmulationError::PlatformEmulationError)?;
 
-            Ok(())
+            Ok(EmulateStatus::Completed)
         }
     };
 }
@@ -47,14 +47,14 @@ macro_rules! mov_rm_imm {
             insn: &Instruction,
             state: &mut T,
             platform: &mut dyn PlatformEmulator<CpuState = T>,
-        ) -> Result<(), EmulationError> {
+        ) -> Result<EmulateStatus, EmulationError> {
             let imm = get_op(&insn, 1, size_of::<$bound>(), state, platform)
                 .map_err(EmulationError::PlatformEmulationError)?;
 
             set_op(&insn, 0, size_of::<$bound>(), state, platform, imm)
                 .map_err(EmulationError::PlatformEmulationError)?;
 
-            Ok(())
+            Ok(EmulateStatus::Completed)
         }
     };
 }
@@ -66,7 +66,7 @@ macro_rules! movzx {
             insn: &Instruction,
             state: &mut T,
             platform: &mut dyn PlatformEmulator<CpuState = T>,
-        ) -> Result<(), EmulationError> {
+        ) -> Result<EmulateStatus, EmulationError> {
             let src_value = get_op(&insn, 1, size_of::<$src_op_size>(), state, platform)
                 .map_err(EmulationError::PlatformEmulationError)?;
 
@@ -80,7 +80,7 @@ macro_rules! movzx {
             )
             .map_err(EmulationError::PlatformEmulationError)?;
 
-            Ok(())
+            Ok(EmulateStatus::Completed)
         }
     };
 }
@@ -99,14 +99,14 @@ macro_rules! mov_r_imm {
             insn: &Instruction,
             state: &mut T,
             platform: &mut dyn PlatformEmulator<CpuState = T>,
-        ) -> Result<(), EmulationError> {
+        ) -> Result<EmulateStatus, EmulationError> {
             let imm = get_op(&insn, 1, size_of::<$bound>(), state, platform)
                 .map_err(EmulationError::PlatformEmulationError)?;
 
             set_op(&insn, 0, size_of::<$bound>(), state, platform, imm)
                 .map_err(EmulationError::PlatformEmulationError)?;
 
-            Ok(())
+            Ok(EmulateStatus::Completed)
         }
     };
 }
