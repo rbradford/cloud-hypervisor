@@ -1515,4 +1515,51 @@ mod tests {
         notifier.region_added(&region);
         notifier.region_removed(&region);
     }
+
+    #[test]
+    fn generic_vhost_user_offers_device_specific_features() {
+        let device_bits = (1u64 << 0) | (1u64 << 23) | (1u64 << 50) | (1u64 << 63);
+        let unsupported_transport_bits = (1u64 << 24) | (1u64 << 34) | (1u64 << 38) | (1u64 << 49);
+        let protocol_features = VhostUserVirtioFeatures::PROTOCOL_FEATURES.bits();
+        let backend_features = (1u64 << VIRTIO_F_VERSION_1)
+            | device_bits
+            | unsupported_transport_bits
+            | protocol_features;
+
+        let temp_dir = TempDir::new_with_prefix("/tmp/vhost-user-generic-").unwrap();
+        let socket_path = temp_dir.as_path().join("backend.sock");
+        let listener = UnixListener::bind(&socket_path).unwrap();
+        let backend = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            assert!(read_request(&mut stream, FrontendReq::SET_OWNER).is_empty());
+            assert!(read_request(&mut stream, FrontendReq::GET_FEATURES).is_empty());
+            write_reply(&mut stream, FrontendReq::GET_FEATURES, backend_features);
+            assert!(read_request(&mut stream, FrontendReq::GET_PROTOCOL_FEATURES).is_empty());
+            write_reply(&mut stream, FrontendReq::GET_PROTOCOL_FEATURES, 0);
+            assert_eq!(
+                read_request(&mut stream, FrontendReq::SET_PROTOCOL_FEATURES),
+                0u64.to_ne_bytes()
+            );
+        });
+
+        let device = GenericVhostUser::new(
+            "test".to_string(),
+            socket_path.to_str().unwrap(),
+            vec![256],
+            vm_virtio::VirtioDeviceType::Gpu as u32,
+            None,
+            SeccompAction::Allow,
+            EventFd::new(libc::EFD_NONBLOCK).unwrap(),
+            false,
+            None,
+            None,
+        )
+        .unwrap();
+
+        assert_eq!(
+            device.features(),
+            (1u64 << VIRTIO_F_VERSION_1) | device_bits
+        );
+        backend.join().unwrap();
+    }
 }

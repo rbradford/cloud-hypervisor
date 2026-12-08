@@ -25,6 +25,10 @@ use crate::{
     VirtioInterruptType, VirtioSharedMemoryList,
 };
 
+// Virtio 1.3 section 6 reserves bits 24 to 49 for transport and common
+// features, leaving bits 0 to 23 and 50 to 63 for device specific features.
+const VIRTIO_DEVICE_SPECIFIC_FEATURES_MASK: u64 = 0xfffc_0000_00ff_ffff;
+
 pub type State = VhostUserState<()>;
 
 struct BackendReqHandler {
@@ -108,7 +112,8 @@ impl GenericVhostUser {
                 | VhostUserProtocolFeatures::DEVICE_STATE
                 | VhostUserProtocolFeatures::BACKEND_REQ;
 
-            let avail_features = super::DEFAULT_VIRTIO_FEATURES;
+            let avail_features =
+                super::DEFAULT_VIRTIO_FEATURES | VIRTIO_DEVICE_SPECIFIC_FEATURES_MASK;
 
             let (acked_features, acked_protocol_features) = vu.negotiate_features(
                 avail_features,
