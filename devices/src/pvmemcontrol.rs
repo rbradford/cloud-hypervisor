@@ -4,7 +4,7 @@
 //
 
 use std::any::Any;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::ffi::CString;
 use std::os::unix::io::AsRawFd;
 use std::sync::{Arc, Barrier};
@@ -38,6 +38,7 @@ const PVMEMCONTROL_SUBSYSTEM_ID: u16 = 0x011F;
 const MAJOR_VERSION: u64 = 1;
 const MINOR_VERSION: u64 = 0;
 const MAX_CONNECTIONS: usize = 4096;
+const MAX_MODIFIED_VMAS: usize = 1024;
 
 #[derive(Error, Debug)]
 pub enum Error {
@@ -316,6 +317,7 @@ pub struct PvmemcontrolDevice {
     mem: GuestMemory,
     transport: PvmemcontrolTransport,
     state: PvmemcontrolState,
+    modified_vmas: BTreeSet<(u64, u64)>,
 }
 
 impl PvmemcontrolDevice {
@@ -341,6 +343,7 @@ impl PvmemcontrolDevice {
             mem,
             transport,
             state,
+            modified_vmas: BTreeSet::new(),
         }
     }
 
@@ -626,8 +629,56 @@ impl PvmemcontrolDevice {
         })
     }
 
+    fn vma_range(addr: u64, length: u64) -> Option<(u64, u64)> {
+        if length == 0 {
+            return None;
+        }
+        let page_size = get_page_size() as u64;
+        let start = addr & !(page_size - 1);
+        let end = addr
+            .checked_add(length)?
+            .checked_next_multiple_of(page_size)?;
+        Some((start, end))
+    }
+
+    fn operate_vma<F>(
+        &mut self,
+        addr: u64,
+        length: u64,
+        revert: bool,
+        op: F,
+    ) -> result::Result<(), Error>
+    where
+        F: FnOnce(&Self) -> result::Result<(), Error>,
+    {
+        let Some(range) = Self::vma_range(addr, length) else {
+            return op(self);
+        };
+
+        let has_covered = revert
+            && self
+                .modified_vmas
+                .iter()
+                .any(|&(s, e)| s >= range.0 && e <= range.1);
+        let tracked = self.modified_vmas.contains(&range);
+        if !has_covered && !tracked && self.modified_vmas.len() >= MAX_MODIFIED_VMAS {
+            return Err(Error::LibcFail(io::Error::from_raw_os_error(libc::ENOMEM)));
+        }
+
+        op(self)?;
+
+        if has_covered {
+            self.modified_vmas
+                .retain(|&(s, e)| s < range.0 || e > range.1);
+        } else if !tracked {
+            self.modified_vmas.insert(range);
+        }
+
+        Ok(())
+    }
+
     fn process_request(
-        &self,
+        &mut self,
         func_code: FunctionCode,
         addr: u64,
         length: u64,
@@ -647,23 +698,37 @@ impl PvmemcontrolDevice {
             FunctionCode::Remove => self.madvise(addr, length, libc::MADV_REMOVE),
             FunctionCode::Free => self.madvise(addr, length, libc::MADV_FREE),
             FunctionCode::Pageout => self.madvise(addr, length, libc::MADV_PAGEOUT),
-            FunctionCode::Dontdump => self.madvise(addr, length, libc::MADV_DONTDUMP),
-            FunctionCode::SetVMAAnonName => self.set_vma_anon_name(addr, length, arg),
+            FunctionCode::Dontdump => self.operate_vma(addr, length, false, |s| {
+                s.madvise(addr, length, libc::MADV_DONTDUMP)
+            }),
+            FunctionCode::SetVMAAnonName => self.operate_vma(addr, length, arg == 0, |s| {
+                s.set_vma_anon_name(addr, length, arg)
+            }),
             FunctionCode::Mlock => {
                 let onfault = (arg as libc::c_uint) & libc::MLOCK_ONFAULT != 0;
-                self.mlock(addr, length, onfault)
+                self.operate_vma(addr, length, false, |s| s.mlock(addr, length, onfault))
             }
-            FunctionCode::Munlock => self.munlock(addr, length),
+            FunctionCode::Munlock => {
+                self.operate_vma(addr, length, true, |s| s.munlock(addr, length))
+            }
             FunctionCode::MprotectNone | FunctionCode::MprotectR | FunctionCode::MprotectW => {
                 Err(Error::UnknownFunctionCode(func_code as u64))
             }
-            FunctionCode::MprotectRW => {
-                self.mprotect(addr, length, libc::PROT_READ | libc::PROT_WRITE)
-            }
-            FunctionCode::Mergeable => self.madvise(addr, length, libc::MADV_MERGEABLE),
-            FunctionCode::Unmergeable => self.madvise(addr, length, libc::MADV_UNMERGEABLE),
-            FunctionCode::Hugepage => self.madvise(addr, length, libc::MADV_HUGEPAGE),
-            FunctionCode::NoHugepage => self.madvise(addr, length, libc::MADV_NOHUGEPAGE),
+            FunctionCode::MprotectRW => self.operate_vma(addr, length, true, |s| {
+                s.mprotect(addr, length, libc::PROT_READ | libc::PROT_WRITE)
+            }),
+            FunctionCode::Mergeable => self.operate_vma(addr, length, false, |s| {
+                s.madvise(addr, length, libc::MADV_MERGEABLE)
+            }),
+            FunctionCode::Unmergeable => self.operate_vma(addr, length, true, |s| {
+                s.madvise(addr, length, libc::MADV_UNMERGEABLE)
+            }),
+            FunctionCode::Hugepage => self.operate_vma(addr, length, false, |s| {
+                s.madvise(addr, length, libc::MADV_HUGEPAGE)
+            }),
+            FunctionCode::NoHugepage => self.operate_vma(addr, length, true, |s| {
+                s.madvise(addr, length, libc::MADV_NOHUGEPAGE)
+            }),
             FunctionCode::DontneedLockedBatch => self.madvise_dontneed_locked_batch(addr, length),
             FunctionCode::DontneedLocked => self.madvise(addr, length, libc::MADV_DONTNEED_LOCKED),
         };
@@ -671,7 +736,7 @@ impl PvmemcontrolDevice {
     }
 
     fn handle_request(
-        &self,
+        &mut self,
         PvmemcontrolReq {
             func_code,
             addr,
@@ -713,7 +778,7 @@ impl PvmemcontrolDevice {
         Ok(resp)
     }
 
-    fn handle_pvmemcontrol_request(&self, guest_addr: GuestAddress) {
+    fn handle_pvmemcontrol_request(&mut self, guest_addr: GuestAddress) {
         let mut request = PvmemcontrolReq::new_zeroed();
         if self
             .mem
@@ -951,7 +1016,7 @@ mod tests {
             Some(FileOffset::new(file.try_clone().unwrap(), 0)),
         )])
         .unwrap();
-        let dev = PvmemcontrolDevice::new("test".to_string(), 0.into(), mem);
+        let mut dev = PvmemcontrolDevice::new("test".to_string(), 0.into(), mem);
 
         // A range starting in guest RAM but running past the region end.
         dev.process_request(FunctionCode::Dontneed, 0, 2 * REGION_SIZE as u64, 0)
@@ -988,7 +1053,7 @@ mod tests {
     fn mprotect_restrictive_codes_return_eopnotsupp() {
         let page_size = get_page_size() as usize;
         let mem = GuestMemory::from_ranges(&[(GuestAddress(0), page_size)]).unwrap();
-        let dev = PvmemcontrolDevice::new("test".to_string(), 0.into(), mem.clone());
+        let mut dev = PvmemcontrolDevice::new("test".to_string(), 0.into(), mem.clone());
 
         for code in [
             FunctionCode::MprotectNone,
@@ -1051,7 +1116,7 @@ mod tests {
             Some(FileOffset::new(file, 0)),
         )])
         .unwrap();
-        let dev = PvmemcontrolDevice::new("test".to_string(), 0.into(), mem.clone());
+        let mut dev = PvmemcontrolDevice::new("test".to_string(), 0.into(), mem.clone());
 
         for (page, code) in [
             (0usize, FunctionCode::Dontneed),
@@ -1070,5 +1135,44 @@ mod tests {
         let guard = mem.memory();
         let region = guard.find_region(GuestAddress(0)).unwrap();
         assert!(!region.bitmap().dirty_at(3 * page_size));
+    }
+
+    #[test]
+    fn vma_splitting_ops_respect_cap_and_credit_reverts() {
+        let page_size = get_page_size() as usize;
+        let region_size = (MAX_MODIFIED_VMAS + 2) * 2 * page_size;
+        let mem = GuestMemory::from_ranges(&[(GuestAddress(0), region_size)]).unwrap();
+        let mut dev = PvmemcontrolDevice::new("test".to_string(), 0.into(), mem);
+
+        for i in 0..MAX_MODIFIED_VMAS {
+            let addr = (i * 2 * page_size) as u64;
+            dev.process_request(FunctionCode::Dontdump, addr, page_size as u64, 0)
+                .unwrap();
+        }
+        assert_eq!(dev.modified_vmas.len(), MAX_MODIFIED_VMAS);
+
+        // Next distinct range hits the cap and returns ENOMEM.
+        let extra = (MAX_MODIFIED_VMAS * 2 * page_size) as u64;
+        let resp = dev
+            .handle_request(PvmemcontrolReq {
+                func_code: (FunctionCode::Dontdump as u64).into(),
+                addr: extra.into(),
+                length: (page_size as u64).into(),
+                arg: 0u64.into(),
+            })
+            .unwrap();
+        assert_eq!(resp.ret_errno.get(), libc::ENOMEM as u32);
+
+        // Operating on an already tracked range still succeeds.
+        dev.process_request(FunctionCode::Dontdump, 0, page_size as u64, 0)
+            .unwrap();
+
+        // Reverting a tracked range frees a slot for a new distinct range.
+        dev.process_request(FunctionCode::Munlock, 0, page_size as u64, 0)
+            .unwrap();
+        assert_eq!(dev.modified_vmas.len(), MAX_MODIFIED_VMAS - 1);
+        dev.process_request(FunctionCode::Dontdump, extra, page_size as u64, 0)
+            .unwrap();
+        assert_eq!(dev.modified_vmas.len(), MAX_MODIFIED_VMAS);
     }
 }
