@@ -135,7 +135,7 @@ pub trait CpuStateManager: Clone {
                     })?)
             }
 
-            CpuMode::Protected | CpuMode::Real => {
+            CpuMode::Protected | CpuMode::Protected16 | CpuMode::Real => {
                 let segment_type = segment_register.segment_type();
 
                 // Must not write to a read-only segment.
@@ -427,23 +427,24 @@ impl CpuStateManager for EmulatorCpuState {
     fn mode(&self) -> Result<CpuMode, PlatformError> {
         let efer = self.efer();
         let cr0 = self.read_reg(Register::CR0)?;
-        let mut mode = CpuMode::Real;
+        let cs = self.read_segment(Register::CS)?;
 
-        if (cr0 & CR0_PE) == CR0_PE {
-            mode = CpuMode::Protected;
-        }
-
-        if (efer & EFER_LMA) == EFER_LMA {
-            if mode != CpuMode::Protected {
+        if (cr0 & CR0_PE) == 0 {
+            if (efer & EFER_LMA) == EFER_LMA {
                 return Err(PlatformError::InvalidState(anyhow!(
                     "Protection must be enabled in long mode"
                 )));
             }
-
-            mode = CpuMode::Long;
+            return Ok(CpuMode::Real);
         }
 
-        Ok(mode)
+        if (efer & EFER_LMA) == EFER_LMA && cs.long() != 0 {
+            Ok(CpuMode::Long)
+        } else if cs.db() != 0 {
+            Ok(CpuMode::Protected)
+        } else {
+            Ok(CpuMode::Protected16)
+        }
     }
 }
 
@@ -530,7 +531,15 @@ impl<T: CpuStateManager> Emulator<'_, T> {
         num_insn: Option<usize>,
     ) -> EmulationResult<T> {
         let mut state = old_state.clone();
-        let mut decoder = Decoder::new(64, insn_stream, DecoderOptions::NONE);
+        let bitness = match state
+            .mode()
+            .map_err(EmulationError::PlatformEmulationError)?
+        {
+            CpuMode::Long => 64,
+            CpuMode::Protected => 32,
+            CpuMode::Protected16 | CpuMode::Real | CpuMode::Virtual8086 => 16,
+        };
+        let mut decoder = Decoder::new(bitness, insn_stream, DecoderOptions::NONE);
         let mut insn = Instruction::default();
         let mut num_insn_emulated: usize = 0;
         let mut fetched_insn_stream: [u8; 16] = [0; 16];
@@ -565,7 +574,7 @@ impl<T: CpuStateManager> Emulator<'_, T> {
 
                 // Once we have the new stream, we must create a new decoder
                 // and emulate one last instruction from the last decoded IP.
-                decoder = Decoder::new(64, &fetched_insn_stream, DecoderOptions::NONE);
+                decoder = Decoder::new(bitness, &fetched_insn_stream, DecoderOptions::NONE);
                 decoder.set_ip(last_decoded_ip);
                 decoder.decode_out(&mut insn);
                 if decoder.last_error() != DecoderError::None {
@@ -654,7 +663,7 @@ mod mock_vmm {
             memory: Option<(u64, &[u8])>,
         ) -> MockVmm {
             let _ = env_logger::try_init();
-            let cs_reg = segment_from_gdt(gdt_entry(0xc09b, 0, 0xffffffff), 1);
+            let cs_reg = segment_from_gdt(gdt_entry(0xa09b, 0, 0xffffffff), 1);
             let ds_reg = segment_from_gdt(gdt_entry(0xc093, 0, 0xffffffff), 2);
             let es_reg = segment_from_gdt(gdt_entry(0xc093, 0, 0xffffffff), 3);
             cfg_select! {
@@ -671,7 +680,11 @@ mod mock_vmm {
             };
             let mut initial_state = CpuState {
                 regs: std_regs,
-                sregs: SpecialRegisters::default(),
+                sregs: SpecialRegisters {
+                    cr0: CR0_PE,
+                    efer: EFER_LMA,
+                    ..Default::default()
+                },
             };
             initial_state.set_ip(ip);
             initial_state.write_segment(Register::CS, cs_reg).unwrap();
@@ -994,10 +1007,24 @@ mod tests {
         }
     }
 
+    fn protected_mode_state() -> EmulatorCpuState {
+        use crate::arch::x86::gdt::{gdt_entry, segment_from_gdt};
+
+        let vmm = MockVmm::new(0, vec![], None);
+        let mut state = vmm.cpu_state(0).unwrap();
+        state.sregs.efer = 0;
+        state
+            .write_segment(
+                Register::CS,
+                segment_from_gdt(gdt_entry(0xc09b, 0, 0xffffffff), 1),
+            )
+            .unwrap();
+        state
+    }
+
     #[test]
     fn test_linearize_read_only_segment() {
-        let vmm = MockVmm::new(0, vec![(Register::CR0, CR0_PE)], None);
-        let mut state = vmm.cpu_state(0).unwrap();
+        let mut state = protected_mode_state();
 
         // Read-only, accessed data segment (type 1): reads are fine, writes
         // are not.
@@ -1019,8 +1046,7 @@ mod tests {
 
     #[test]
     fn test_linearize_expand_down_segment() {
-        let vmm = MockVmm::new(0, vec![(Register::CR0, CR0_PE)], None);
-        let mut state = vmm.cpu_state(0).unwrap();
+        let mut state = protected_mode_state();
 
         // Read/write, expand-down, accessed data segment (type 7) with a
         // 32-bit upper bound: the valid offsets are limit + 1 to 0xffff_ffff.
@@ -1053,8 +1079,7 @@ mod tests {
     fn test_linearize_granularity_limit() {
         use crate::arch::x86::gdt::{gdt_entry, segment_from_gdt};
 
-        let vmm = MockVmm::new(0, vec![(Register::CR0, CR0_PE)], None);
-        let mut state = vmm.cpu_state(0).unwrap();
+        let mut state = protected_mode_state();
 
         for (raw_limit, expected_limit) in [(0x1, 0x1fff), (0x1_0000, 0x1000_0fff)] {
             let ds = segment_from_gdt(gdt_entry(0xc093, 0x1_0000, raw_limit), 2);
@@ -1067,5 +1092,80 @@ mod tests {
                 .linearize(Register::DS, expected_limit + 1, true)
                 .unwrap_err();
         }
+    }
+
+    #[test]
+    fn test_cpu_modes_and_address_sizes() {
+        use crate::arch::x86::gdt::{gdt_entry, segment_from_gdt};
+
+        // 16-bit protected mode (CS.D=0, CS.L=0): mov ax, [bx+si] (8b 00)
+        // wraps BX + SI to 16 bits.
+        let mut vmm = MockVmm::new(
+            0x100,
+            vec![(Register::RBX, 0x1_fff0), (Register::RSI, 0x20)],
+            Some((0x10, &0xbeefu16.to_le_bytes())),
+        );
+        let mut state = vmm.cpu_state(0).unwrap();
+        state.sregs.efer = 0;
+        state
+            .write_segment(
+                Register::CS,
+                segment_from_gdt(gdt_entry(0x809b, 0, 0xffffffff), 1),
+            )
+            .unwrap();
+        assert_eq!(state.mode().unwrap(), CpuMode::Protected16);
+        vmm.set_cpu_state(0, state).unwrap();
+        vmm.emulate_first_insn(0, &[0x8b, 0x00]).unwrap();
+        assert_eq!(
+            vmm.cpu_state(0).unwrap().read_reg(Register::AX).unwrap(),
+            0xbeef
+        );
+
+        // 32-bit compatibility mode (EFER.LMA=1, CS.L=0, CS.D=1): mov eax, [ebx+0x20]
+        let mut vmm = MockVmm::new(
+            0x100,
+            vec![(Register::RBX, 0x1_ffff_fff0)],
+            Some((0x10, &0x1234_5678u32.to_le_bytes())),
+        );
+        let mut state = vmm.cpu_state(0).unwrap();
+        state
+            .write_segment(
+                Register::CS,
+                segment_from_gdt(gdt_entry(0xc09b, 0, 0xffffffff), 1),
+            )
+            .unwrap();
+        assert_eq!(state.mode().unwrap(), CpuMode::Protected);
+        vmm.set_cpu_state(0, state).unwrap();
+        vmm.emulate_first_insn(0, &[0x8b, 0x43, 0x20]).unwrap();
+        assert_eq!(
+            vmm.cpu_state(0).unwrap().read_reg(Register::EAX).unwrap(),
+            0x1234_5678
+        );
+
+        // 64-bit mode with 0x67 address-size override: mov eax, [ebx+0x20] and 0x67 rep movsb
+        let mut vmm = MockVmm::new(
+            0x100,
+            vec![
+                (Register::RBX, 0x1_ffff_fff0),
+                (Register::RCX, 0x2_0000_0002),
+                (Register::RSI, 0x3_0000_0010),
+                (Register::RDI, 0x4_0000_0020),
+            ],
+            Some((0x10, &[0xde, 0xad, 0xbe, 0xef])),
+        );
+        vmm.emulate_first_insn(0, &[0x67, 0x8b, 0x43, 0x20])
+            .unwrap();
+        assert_eq!(
+            vmm.cpu_state(0).unwrap().read_reg(Register::EAX).unwrap(),
+            0xefbe_adde
+        );
+        vmm.emulate_first_insn(0, &[0x67, 0xf3, 0xa4]).unwrap();
+        let mut copied = [0u8; 2];
+        vmm.read_memory(0x20, &mut copied).unwrap();
+        assert_eq!(copied, [0xde, 0xad]);
+        let state = vmm.cpu_state(0).unwrap();
+        assert_eq!(state.read_reg(Register::RCX).unwrap(), 0);
+        assert_eq!(state.read_reg(Register::RSI).unwrap(), 0x12);
+        assert_eq!(state.read_reg(Register::RDI).unwrap(), 0x22);
     }
 }

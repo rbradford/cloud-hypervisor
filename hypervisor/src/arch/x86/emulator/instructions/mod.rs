@@ -119,6 +119,46 @@ fn set_op<T: CpuStateManager>(
     Ok(())
 }
 
+fn effective_address_size(insn: &Instruction) -> u32 {
+    let reg_size = |reg: Register| {
+        if reg.is_gpr64() {
+            8
+        } else if reg.is_gpr32() {
+            4
+        } else if reg.is_gpr16() {
+            2
+        } else {
+            0
+        }
+    };
+    let size = reg_size(insn.memory_base()).max(reg_size(insn.memory_index()));
+    if size != 0 {
+        size
+    } else if insn.memory_displ_size() >= 2 {
+        insn.memory_displ_size()
+    } else {
+        match insn.code_size() {
+            CodeSize::Code64 => 8,
+            CodeSize::Code32 => 4,
+            CodeSize::Code16 => 2,
+            _ => 8,
+        }
+    }
+}
+
+pub(super) fn string_op_regs(
+    insn: &Instruction,
+) -> Result<(Register, Register, Register, u64), EmulationError> {
+    match insn.op0_kind() {
+        OpKind::MemoryESDI => Ok((Register::CX, Register::SI, Register::DI, 0xffff)),
+        OpKind::MemoryESEDI => Ok((Register::ECX, Register::ESI, Register::EDI, 0xffff_ffff)),
+        OpKind::MemoryESRDI => Ok((Register::RCX, Register::RSI, Register::RDI, u64::MAX)),
+        kind => Err(EmulationError::InvalidOperand(anyhow!(
+            "Unsupported string operand kind {kind:?}"
+        ))),
+    }
+}
+
 // Returns the linear a.k.a. virtual address for a memory operand.
 fn memory_operand_address<T: CpuStateManager>(
     insn: &Instruction,
@@ -144,6 +184,11 @@ fn memory_operand_address<T: CpuStateManager>(
     }
 
     address = address.wrapping_add(insn.memory_displacement64());
+    address = match effective_address_size(insn) {
+        2 => address & 0xffff,
+        4 => address & 0xffff_ffff,
+        _ => address,
+    };
 
     // Translate to a linear address.
     state.linearize(insn.memory_segment(), address, write)

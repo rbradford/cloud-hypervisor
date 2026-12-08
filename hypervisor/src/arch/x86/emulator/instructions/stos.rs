@@ -22,21 +22,25 @@ macro_rules! stos {
             state: &mut T,
             platform: &mut dyn PlatformEmulator<CpuState = T>,
         ) -> Result<(), EmulationError> {
+            let (count_reg, _, dst_reg, addr_mask) = string_op_regs(insn)?;
             let rcx = if insn.has_rep_prefix() {
                 state
-                    .read_reg(Register::ECX)
+                    .read_reg(count_reg)
                     .map_err(|e| EmulationError::InvalidOperand(anyhow!(e)))?
             } else {
                 0
             };
             let mut count = string_op_repeat_count(insn.has_rep_prefix(), rcx);
+            if count == 0 {
+                return Ok(());
+            }
 
             let rax = state
                 .read_reg(Register::RAX)
                 .map_err(|e| EmulationError::InvalidOperand(anyhow!(e)))?;
 
             let mut rdi = state
-                .read_reg(Register::RDI)
+                .read_reg(dst_reg)
                 .map_err(|e| EmulationError::InvalidOperand(anyhow!(e)))?;
 
             let backwards = string_op_backwards(state.flags());
@@ -52,16 +56,16 @@ macro_rules! stos {
                     .write_memory(dst, &rax_bytes[0..len])
                     .map_err(EmulationError::PlatformEmulationError)?;
 
-                rdi = advance_string_op_index(rdi, len, backwards);
+                rdi = advance_string_op_index(rdi, len, backwards) & addr_mask;
                 count -= 1;
             }
 
             state
-                .write_reg(Register::RDI, rdi)
+                .write_reg(dst_reg, rdi)
                 .map_err(|e| EmulationError::InvalidOperand(anyhow!(e)))?;
             if insn.has_rep_prefix() {
                 state
-                    .write_reg(Register::ECX, 0)
+                    .write_reg(count_reg, 0)
                     .map_err(|e| EmulationError::InvalidOperand(anyhow!(e)))?;
             }
 
