@@ -209,11 +209,12 @@ impl MsiConfig {
     ) -> Result<Self, Error> {
         let cap = if let Some(state) = state {
             if state.cap.enabled() {
-                for idx in 0..state.cap.num_enabled_vectors() {
+                let vectors = state.cap.num_enabled_vectors();
+                for idx in 0..vectors {
                     let config = MsiIrqSourceConfig {
                         high_addr: state.cap.msg_addr_hi,
                         low_addr: state.cap.msg_addr_lo,
-                        data: state.cap.msg_data as u32,
+                        data: (u32::from(state.cap.msg_data) & !(vectors as u32 - 1)) | idx as u32,
                         devid: 0,
                     };
 
@@ -272,11 +273,12 @@ impl MsiConfig {
         self.cap.update(offset, data);
 
         if self.cap.enabled() {
-            for idx in 0..self.num_enabled_vectors() {
+            let vectors = self.num_enabled_vectors();
+            for idx in 0..vectors {
                 let config = MsiIrqSourceConfig {
                     high_addr: self.cap.msg_addr_hi,
                     low_addr: self.cap.msg_addr_lo,
-                    data: self.cap.msg_data as u32,
+                    data: (u32::from(self.cap.msg_data) & !(vectors as u32 - 1)) | idx as u32,
                     devid: 0,
                 };
 
