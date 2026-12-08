@@ -612,29 +612,26 @@ impl MemEpollHandler {
         let mut config = self.config.lock().unwrap();
         if let Err(e) = self.discard_memory_range(0, config.region_size) {
             error!("failed discarding memory range: {e}");
-            return VIRTIO_MEM_RESP_ERROR;
+            return VIRTIO_MEM_RESP_BUSY;
         }
 
         // Remaining plugged blocks are unmapped.
-        if config.plugged_size > 0 {
-            let handlers: Vec<_> = self
-                .dma_mapping_handlers
-                .lock()
-                .unwrap()
-                .values()
-                .filter_map(Weak::upgrade)
-                .collect();
-            for (idx, plugged) in self.blocks_state.lock().unwrap().inner().iter().enumerate() {
-                if *plugged {
-                    let gpa = config.addr + (idx as u64 * config.block_size);
-                    for handler in &handlers {
-                        if let Err(e) = handler.unmap(gpa, config.block_size) {
-                            error!(
-                                "Failed DMA unmapping addr 0x{gpa:x} size 0x{:x}: {e}",
-                                config.block_size
-                            );
-                            return VIRTIO_MEM_RESP_ERROR;
-                        }
+        let handlers: Vec<_> = self
+            .dma_mapping_handlers
+            .lock()
+            .unwrap()
+            .values()
+            .filter_map(Weak::upgrade)
+            .collect();
+        for (idx, plugged) in self.blocks_state.lock().unwrap().inner().iter().enumerate() {
+            if *plugged {
+                let gpa = config.addr + (idx as u64 * config.block_size);
+                for handler in &handlers {
+                    if let Err(e) = handler.unmap(gpa, config.block_size) {
+                        error!(
+                            "Failed DMA unmapping addr 0x{gpa:x} size 0x{:x}: {e}",
+                            config.block_size
+                        );
                     }
                 }
             }
@@ -1299,5 +1296,60 @@ mod tests {
             VIRTIO_MEM_RESP_ERROR
         );
         assert_eq!(handler.config.lock().unwrap().plugged_size, 0);
+    }
+
+    #[test]
+    fn unplug_all_clears_state_and_acks_on_unmap_failure() {
+        struct FailingUnmap;
+
+        impl ExternalDmaMapping for FailingUnmap {
+            fn map(
+                &self,
+                _iova: u64,
+                _gpa: u64,
+                _size: u64,
+            ) -> result::Result<(), ExternalDmaMappingError> {
+                Ok(())
+            }
+
+            fn unmap(&self, iova: u64, size: u64) -> result::Result<(), ExternalDmaMappingError> {
+                Err(ExternalDmaMappingError::Unmap {
+                    iova,
+                    size,
+                    source: io::Error::other("unmap failed").into(),
+                })
+            }
+        }
+
+        let block_size = VIRTIO_MEM_DEFAULT_BLOCK_SIZE;
+        let mut handler = test_handler(4, 2 * block_size);
+        let failing: Arc<dyn ExternalDmaMapping> = Arc::new(FailingUnmap);
+        let recording = Arc::new(RecordingDmaMapping::default());
+        {
+            let mut handlers = handler.dma_mapping_handlers.lock().unwrap();
+            handlers.insert(VirtioMemMappingSource::Container, Arc::downgrade(&failing));
+            handlers.insert(
+                VirtioMemMappingSource::Device(0),
+                Arc::downgrade(&(Arc::clone(&recording) as Arc<dyn ExternalDmaMapping>)),
+            );
+        }
+
+        assert_eq!(
+            handler.state_change_request(0, 2, true),
+            VIRTIO_MEM_RESP_ACK
+        );
+        assert_eq!(handler.unplug_all(), VIRTIO_MEM_RESP_ACK);
+        assert_eq!(handler.config.lock().unwrap().plugged_size, 0);
+        assert!(
+            handler
+                .blocks_state
+                .lock()
+                .unwrap()
+                .is_range_state(0, 4, false)
+        );
+        assert_eq!(
+            *recording.unmaps.lock().unwrap(),
+            vec![(0, block_size), (block_size, block_size)]
+        );
     }
 }
