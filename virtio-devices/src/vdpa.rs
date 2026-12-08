@@ -31,8 +31,8 @@ use vmm_sys_util::ioctl_io_nr;
 use crate::device::ActivationContext;
 use crate::{
     ActivateError, ActivateResult, DEVICE_ACKNOWLEDGE, DEVICE_DRIVER, DEVICE_DRIVER_OK,
-    DEVICE_FEATURES_OK, GuestMemory, VIRTIO_F_ACCESS_PLATFORM, VirtioCommon, VirtioDevice,
-    VirtioInterrupt, VirtioInterruptType, get_host_address_range,
+    DEVICE_FAILED, DEVICE_FEATURES_OK, DEVICE_NEEDS_RESET, GuestMemory, VIRTIO_F_ACCESS_PLATFORM,
+    VirtioCommon, VirtioDevice, VirtioInterrupt, VirtioInterruptType, get_host_address_range,
 };
 
 #[derive(Error, Debug)]
@@ -47,6 +47,8 @@ pub enum Error {
         #[source]
         source: vhost::Error,
     },
+    #[error("Device rejected virtio status: {0:#x}")]
+    DeviceRejectedStatus(u8),
     #[error("Failed to map DMA range")]
     DmaMap(#[source] vhost::Error),
     #[error("Failed to unmap DMA range")]
@@ -61,6 +63,8 @@ pub enum Error {
     GetFeatures(#[source] vhost::Error),
     #[error("Failed to get the IOVA range")]
     GetIovaRange(#[source] vhost::Error),
+    #[error("Failed to get virtio status")]
+    GetStatus(#[source] vhost::Error),
     #[error("Failed to get queue size")]
     GetVringNum(#[source] vhost::Error),
     #[error("Invalid IOVA range: {0}-{1}")]
@@ -123,6 +127,11 @@ pub struct Vdpa {
     enabled_queues: BTreeMap<u16, bool>,
     backend_features: u64,
     migrating: bool,
+}
+
+fn status_accepted(expected: u8, actual: u8) -> bool {
+    let error_bits = (DEVICE_FAILED | DEVICE_NEEDS_RESET) as u8;
+    (actual & expected) == expected && (actual & error_bits) == 0
 }
 
 impl Vdpa {
@@ -227,6 +236,16 @@ impl Vdpa {
         Ok(())
     }
 
+    fn set_and_verify_status(&self, status: u8) -> Result<()> {
+        let vhost = self.vhost.as_ref().ok_or(Error::MissingDevice)?;
+        vhost.set_status(status).map_err(Error::SetStatus)?;
+        let actual = vhost.get_status().map_err(Error::GetStatus)?;
+        if !status_accepted(status, actual) {
+            return Err(Error::DeviceRejectedStatus(actual));
+        }
+        Ok(())
+    }
+
     fn activate_vdpa(
         &mut self,
         virtio_interrupt: &dyn VirtioInterrupt,
@@ -242,6 +261,9 @@ impl Vdpa {
             .ok_or(Error::MissingDevice)?
             .set_backend_features(self.backend_features)
             .map_err(Error::SetBackendFeatures)?;
+
+        let features_ok = (DEVICE_ACKNOWLEDGE | DEVICE_DRIVER | DEVICE_FEATURES_OK) as u8;
+        self.set_and_verify_status(features_ok)?;
 
         self.enabled_queues.clear();
         for (queue_index, queue, queue_evt) in queues.iter() {
@@ -326,13 +348,7 @@ impl Vdpa {
 
         self.enable_vrings(true)?;
 
-        self.vhost
-            .as_ref()
-            .ok_or(Error::MissingDevice)?
-            .set_status(
-                (DEVICE_ACKNOWLEDGE | DEVICE_DRIVER | DEVICE_DRIVER_OK | DEVICE_FEATURES_OK) as u8,
-            )
-            .map_err(Error::SetStatus)
+        self.set_and_verify_status(features_ok | (DEVICE_DRIVER_OK as u8))
     }
 
     fn reset_vdpa(&mut self) -> Result<()> {
@@ -792,5 +808,26 @@ mod tests {
             vdpa.activate(context),
             Err(ActivateError::ActivateVdpa(Error::MissingDevice))
         );
+    }
+
+    #[test]
+    fn status_verification_checks_requested_and_error_bits() {
+        let features_ok = (DEVICE_ACKNOWLEDGE | DEVICE_DRIVER | DEVICE_FEATURES_OK) as u8;
+        let driver_ok = features_ok | (DEVICE_DRIVER_OK as u8);
+        assert!(status_accepted(features_ok, features_ok));
+        assert!(status_accepted(driver_ok, driver_ok));
+        assert!(!status_accepted(
+            features_ok,
+            (DEVICE_ACKNOWLEDGE | DEVICE_DRIVER) as u8
+        ));
+        assert!(!status_accepted(driver_ok, features_ok));
+        assert!(!status_accepted(
+            driver_ok,
+            driver_ok | (DEVICE_FAILED as u8)
+        ));
+        assert!(!status_accepted(
+            driver_ok,
+            driver_ok | (DEVICE_NEEDS_RESET as u8)
+        ));
     }
 }
