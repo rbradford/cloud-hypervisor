@@ -226,6 +226,7 @@ where
             }
 
             if self.stream.socket_type() == SocketType::Stream && !pkt.has_buf() {
+                self.pending_rx.insert(PendingRx::Rw);
                 return Err(VsockError::PktBufMissing);
             }
             let credit = self.peer_avail_credit();
@@ -286,6 +287,10 @@ where
                 }
                 // A batched read ends here once the stream is drained.
                 Err(err) if err.kind() == ErrorKind::WouldBlock => {}
+                Err(err) if err.kind() == ErrorKind::InvalidInput && !pkt.has_buf() => {
+                    self.pending_rx.insert(PendingRx::Rw);
+                    return Err(VsockError::PktBufMissing);
+                }
                 Err(err) => {
                     // We are not expecting any other errors when reading from the underlying
                     // stream. If any show up, we'll immediately kill this connection.
@@ -769,6 +774,7 @@ mod tests {
     use std::{cmp, result, thread};
 
     use libc::EFD_NONBLOCK;
+    use virtio_bindings::virtio_ring::VRING_DESC_F_WRITE;
     use virtio_queue::QueueOwnedT;
     use vm_memory::bitmap::BitmapSlice;
     use vm_memory::{ReadVolatile, VolatileMemoryError, VolatileSlice, WriteVolatile};
@@ -1105,6 +1111,32 @@ mod tests {
             Err(VsockError::NoData) => (),
             other => panic!("{other:?}"),
         }
+
+        // A header only RX buffer must leave Rw pending so a later buffer receives the data.
+        let mut hdr_only_ctx = ctx._vsock_test_ctx.create_epoll_handler_context();
+        hdr_only_ctx.guest_rxvq.dtable[0]
+            .flags
+            .set(VRING_DESC_F_WRITE as u16);
+        let mut hdr_only = VsockPacket::from_rx_virtq_head(
+            &mut hdr_only_ctx.handler.queues[0]
+                .iter(&*ctx._vsock_test_ctx.map)
+                .unwrap()
+                .next()
+                .unwrap(),
+            &hdr_only_ctx.handler.mem,
+            None,
+        )
+        .unwrap();
+        ctx.set_stream(TestStream::new_with_read_buf(data));
+        ctx.notify_epollin();
+        assert!(matches!(
+            ctx.conn.recv_pkt(&mut hdr_only),
+            Err(VsockError::PktBufMissing)
+        ));
+        assert!(ctx.conn.has_pending_rx());
+        ctx.recv();
+        assert_eq!(ctx.pkt.op(), uapi::VSOCK_OP_RW);
+        assert_eq!(ctx.pkt_data().as_slice(), data);
 
         // A recv attempt in an invalid state should yield an instant reset packet.
         ctx.conn.state = ConnState::LocalClosed(true, true);

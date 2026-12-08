@@ -44,7 +44,7 @@ use vmm_sys_util::eventfd::EventFd;
 /// - an event queue FD; and
 /// - a backend FD.
 use super::{
-    ConnectionInfo, SocketType, VsockBackend, VsockPacket,
+    ConnectionInfo, SocketType, VsockBackend, VsockError, VsockPacket,
     defs::uapi::{self, VIRTIO_VSOCK_F_SEQPACKET},
 };
 use crate::device::ActivationContext;
@@ -137,42 +137,50 @@ where
                 self.access_platform.as_deref(),
             ) {
                 Ok(mut pkt) => {
-                    let received = self.backend.write().unwrap().recv_pkt(&mut pkt);
-                    if received.is_ok() {
-                        if pkt.type_() == uapi::VSOCK_TYPE_SEQPACKET && !self.seqpacket_negotiated {
-                            let (src_cid, dst_cid, src_port, dst_port) =
-                                (pkt.src_cid(), pkt.dst_cid(), pkt.src_port(), pkt.dst_port());
-                            pkt.set_src_cid(dst_cid)
-                                .set_dst_cid(src_cid)
-                                .set_src_port(dst_port)
-                                .set_dst_port(src_port)
-                                .set_op(uapi::VSOCK_OP_RST)
-                                .set_len(0)
-                                .set_flags(0);
-                            if let Err(error) = self.backend.write().unwrap().send_pkt(&pkt) {
-                                warn!(
-                                    "vsock: failed to reset unnegotiated SEQPACKET connection: {error}"
-                                );
+                    match self.backend.write().unwrap().recv_pkt(&mut pkt) {
+                        Ok(()) => {
+                            if pkt.type_() == uapi::VSOCK_TYPE_SEQPACKET
+                                && !self.seqpacket_negotiated
+                            {
+                                let (src_cid, dst_cid, src_port, dst_port) =
+                                    (pkt.src_cid(), pkt.dst_cid(), pkt.src_port(), pkt.dst_port());
+                                pkt.set_src_cid(dst_cid)
+                                    .set_dst_cid(src_cid)
+                                    .set_src_port(dst_port)
+                                    .set_dst_port(src_port)
+                                    .set_op(uapi::VSOCK_OP_RST)
+                                    .set_len(0)
+                                    .set_flags(0);
+                                if let Err(error) = self.backend.write().unwrap().send_pkt(&pkt) {
+                                    warn!(
+                                        "vsock: failed to reset unnegotiated SEQPACKET connection: {error}"
+                                    );
+                                }
+                                self.queues[0].go_to_previous_position();
+                                continue;
                             }
-                            self.queues[0].go_to_previous_position();
-                            continue;
-                        }
 
-                        match pkt.commit_hdr(desc_chain.memory()) {
-                            Ok(()) => pkt.hdr().len() as u32 + pkt.len(),
-                            Err(err) => {
-                                warn!(
-                                    "vsock: Error writing packet header to guest memory: \
-                                     {err}. Discarding the package."
-                                );
-                                0
+                            match pkt.commit_hdr(desc_chain.memory()) {
+                                Ok(()) => pkt.hdr().len() as u32 + pkt.len(),
+                                Err(err) => {
+                                    warn!(
+                                        "vsock: Error writing packet header to guest memory: \
+                                         {err}. Discarding the package."
+                                    );
+                                    0
+                                }
                             }
                         }
-                    } else {
-                        // We are using a consuming iterator over the virtio buffers, so, if we can't
-                        // fill in this buffer, we'll need to undo the last iterator step.
-                        self.queues[0].go_to_previous_position();
-                        return Ok((used_descs, false));
+                        Err(VsockError::PktBufMissing) => {
+                            debug!("vsock: skipping header only RX buffer for data packet");
+                            0
+                        }
+                        Err(_) => {
+                            // We are using a consuming iterator over the virtio buffers, so, if we can't
+                            // fill in this buffer, we'll need to undo the last iterator step.
+                            self.queues[0].go_to_previous_position();
+                            return Ok((used_descs, false));
+                        }
                     }
                 }
                 Err(e) => {
@@ -996,6 +1004,28 @@ mod tests {
             Some(epoll::Events::EPOLLIN)
         );
         assert!(!ctx.handler.backend_parked);
+    }
+
+    #[test]
+    fn test_rx_header_only_buffer_consumed_on_missing_buf() {
+        let test_ctx = TestContext::new();
+        let mut ctx = test_ctx.create_epoll_handler_context();
+        let mut helper = EpollHelper::new(&ctx.handler.kill_evt, &ctx.handler.pause_evt).unwrap();
+        let fd = ctx.handler.backend.read().unwrap().get_polled_fd();
+        helper.add_event(fd, BACKEND_EVENT).unwrap();
+
+        ctx.handler.backend.write().unwrap().set_pending_rx(true);
+        ctx.handler
+            .backend
+            .write()
+            .unwrap()
+            .set_rx_err(Some(VsockError::PktBufMissing));
+        let event = epoll::Event::new(epoll::Events::EPOLLIN, BACKEND_EVENT as u64);
+        ctx.handler.handle_event(&mut helper, &event).unwrap();
+
+        assert_eq!(ctx.guest_rxvq.used.idx.get(), 1);
+        assert_eq!(ctx.guest_rxvq.used.ring[0].get().len(), 0);
+        assert!(ctx.handler.backend_parked);
     }
 
     #[test]

@@ -239,6 +239,9 @@ impl VsockChannel for VsockMuxer {
                         conn_res = conn.recv_pkt(pkt);
                         requeue = conn.has_pending_rx();
                     });
+                    if matches!(conn_res, Err(VsockError::PktBufMissing)) {
+                        return conn_res;
+                    }
                     self.rxq.pop().unwrap();
                     // A connection that stays due goes to the back, so a batch serves all of them.
                     if requeue {
