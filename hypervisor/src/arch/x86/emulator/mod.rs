@@ -146,11 +146,7 @@ pub trait CpuStateManager: Clone {
                 }
 
                 let logical_addr = logical_addr & 0xffff_ffffu64;
-                let mut segment_limit: u32 = if segment_register.granularity() != 0 {
-                    (segment_register.limit << 12) | 0xfff
-                } else {
-                    segment_register.limit
-                };
+                let mut segment_limit = segment_register.limit;
 
                 // Expand-down segment
                 if segment_type_expand_down(segment_type) {
@@ -1051,5 +1047,25 @@ mod tests {
             0x1_ffff
         );
         state.linearize(Register::DS, 0x1_0000, true).unwrap_err();
+    }
+
+    #[test]
+    fn test_linearize_granularity_limit() {
+        use crate::arch::x86::gdt::{gdt_entry, segment_from_gdt};
+
+        let vmm = MockVmm::new(0, vec![(Register::CR0, CR0_PE)], None);
+        let mut state = vmm.cpu_state(0).unwrap();
+
+        for (raw_limit, expected_limit) in [(0x1, 0x1fff), (0x1_0000, 0x1000_0fff)] {
+            let ds = segment_from_gdt(gdt_entry(0xc093, 0x1_0000, raw_limit), 2);
+            state.write_segment(Register::DS, ds).unwrap();
+            assert_eq!(
+                state.linearize(Register::DS, expected_limit, true).unwrap(),
+                0x1_0000 + expected_limit
+            );
+            state
+                .linearize(Register::DS, expected_limit + 1, true)
+                .unwrap_err();
+        }
     }
 }
