@@ -46,6 +46,8 @@ const UARTFBRD_MASK: u32 = 0x3f;
 const PL011_INT_TX: u32 = 0x20;
 const PL011_INT_RX: u32 = 0x10;
 
+const PL011_LCR_FEN: u32 = 0x10;
+
 const PL011_FLAG_RXFF: u32 = 0x40;
 const PL011_FLAG_RXFE: u32 = 0x10;
 
@@ -228,19 +230,30 @@ impl Pl011 {
         self.in_buffer_empty_evt = Some(evt);
     }
 
+    fn rx_capacity(&self) -> usize {
+        if (self.lcr & PL011_LCR_FEN) != 0 {
+            PL011_FIFO_SIZE
+        } else {
+            1
+        }
+    }
+
     pub fn fifo_free_space(&self) -> usize {
-        PL011_FIFO_SIZE.saturating_sub(self.read_fifo.len())
+        self.rx_capacity().saturating_sub(self.read_fifo.len())
     }
 
     /// Queues raw bytes for the guest to read and signals the interrupt. Bytes beyond
     /// `fifo_free_space()` are dropped.
     pub fn queue_input_bytes(&mut self, c: &[u8]) -> errno::Result<()> {
         let c = &c[..c.len().min(self.fifo_free_space())];
+        if c.is_empty() {
+            return Ok(());
+        }
         self.read_fifo.extend(c);
         self.read_count += c.len() as u32;
         self.flags &= !PL011_FLAG_RXFE;
 
-        if ((self.lcr & 0x10) == 0) || (self.read_count == 16) {
+        if self.read_fifo.len() >= self.rx_capacity() {
             self.flags |= PL011_FLAG_RXFF;
         }
 
@@ -310,7 +323,7 @@ impl Pl011 {
             }
             UARTLCR_H => {
                 /* Reset the FIFO state on FIFO enable or disable */
-                if ((self.lcr ^ val) & 0x10) != 0 {
+                if ((self.lcr ^ val) & PL011_LCR_FEN) != 0 {
                     self.read_count = 0;
                     self.read_fifo.clear();
                     self.flags &= !PL011_FLAG_RXFF;
@@ -403,8 +416,10 @@ impl BusDevice for Pl011 {
         } else {
             match offset >> 2 {
                 UARTDR => {
-                    self.flags &= !PL011_FLAG_RXFF;
                     let popped = self.read_fifo.pop_front();
+                    if self.read_fifo.len() < self.rx_capacity() {
+                        self.flags &= !PL011_FLAG_RXFF;
+                    }
                     if popped.is_some()
                         && self.read_fifo.is_empty()
                         && let Some(evt) = self.in_buffer_empty_evt.as_ref()
@@ -419,7 +434,7 @@ impl BusDevice for Pl011 {
                     if self.read_count == 0 {
                         self.flags |= PL011_FLAG_RXFE;
                     }
-                    if self.read_count == (self.read_trigger - 1) {
+                    if self.read_count < self.read_trigger {
                         self.int_level &= !PL011_INT_RX;
                     }
                     self.rsr = c >> 8;
@@ -590,6 +605,7 @@ mod tests {
         // write 1 to the interrupt event fd, so that read doesn't block in case the event fd
         // counter doesn't change (for 0 it blocks)
         intr_evt.write(1).unwrap();
+        pl011.write(0, UARTLCR_H << 2, &PL011_LCR_FEN.to_le_bytes());
         pl011.queue_input_bytes(b"abc").unwrap();
 
         assert_eq!(intr_evt.read().unwrap(), 2);
@@ -616,15 +632,51 @@ mod tests {
         );
         pl011.set_in_buffer_empty_evt(empty_evt.try_clone().unwrap());
 
+        pl011.write(0, UARTLCR_H << 2, &PL011_LCR_FEN.to_le_bytes());
+        assert_eq!(empty_evt.read().unwrap(), 1);
         pl011.queue_input_bytes(&[b'a'; PL011_FIFO_SIZE]).unwrap();
         assert_eq!(pl011.fifo_free_space(), 0);
-        pl011.write(0, UARTLCR_H << 2, &0x10u32.to_le_bytes());
+        pl011.write(0, UARTLCR_H << 2, &0u32.to_le_bytes());
 
-        assert_eq!(pl011.fifo_free_space(), PL011_FIFO_SIZE);
+        assert_eq!(pl011.fifo_free_space(), 1);
         assert_eq!(empty_evt.read().unwrap(), 1);
         let mut data = [0u8; 4];
         pl011.read(0, UARTFR << 2, &mut data);
         assert_ne!(u32::from_le_bytes(data) & PL011_FLAG_RXFE, 0);
+        assert_eq!(u32::from_le_bytes(data) & PL011_FLAG_RXFF, 0);
+    }
+
+    #[test]
+    fn pl011_non_fifo_capacity_and_flags() {
+        let intr_evt = EventFd::new(0).unwrap();
+        let mut pl011 = Pl011::new(
+            String::from(SERIAL_NAME),
+            Arc::new(TestInterrupt::new(intr_evt)),
+            None,
+            Instant::now(),
+            None,
+        );
+
+        assert_eq!(pl011.fifo_free_space(), 1);
+        pl011.queue_input_bytes(&[]).unwrap();
+        let mut flags = [0u8; 4];
+        pl011.read(0, UARTFR << 2, &mut flags);
+        assert_ne!(u32::from_le_bytes(flags) & PL011_FLAG_RXFE, 0);
+        assert_eq!(u32::from_le_bytes(flags) & PL011_FLAG_RXFF, 0);
+
+        pl011.queue_input_bytes(b"ab").unwrap();
+        assert_eq!(pl011.fifo_free_space(), 0);
+        pl011.read(0, UARTFR << 2, &mut flags);
+        assert_eq!(u32::from_le_bytes(flags) & PL011_FLAG_RXFE, 0);
+        assert_ne!(u32::from_le_bytes(flags) & PL011_FLAG_RXFF, 0);
+
+        let mut data = [0u8];
+        pl011.read(0, UARTDR, &mut data);
+        assert_eq!(data[0], b'a');
+        assert_eq!(pl011.fifo_free_space(), 1);
+        pl011.read(0, UARTFR << 2, &mut flags);
+        assert_ne!(u32::from_le_bytes(flags) & PL011_FLAG_RXFE, 0);
+        assert_eq!(u32::from_le_bytes(flags) & PL011_FLAG_RXFF, 0);
     }
 
     #[test]
