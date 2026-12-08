@@ -241,6 +241,14 @@ impl PhysicalIommu for IommufdIommu {
         }
     }
 
+    fn device_ids(&self) -> Vec<u32> {
+        self.endpoints.lock().unwrap().keys().copied().collect()
+    }
+
+    fn has_device(&self, device_id: u32) -> bool {
+        self.endpoints.lock().unwrap().contains_key(&device_id)
+    }
+
     fn install_table_entry(&self, device_id: u32, entry: TableEntry) -> Result<(), IommuError> {
         let hwpt_data = match entry {
             #[cfg(target_arch = "aarch64")]

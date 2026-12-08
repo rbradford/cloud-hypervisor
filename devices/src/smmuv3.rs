@@ -2,7 +2,6 @@
 //
 // SPDX-License-Identifier: Apache-2.0
 
-use std::collections::BTreeSet;
 use std::result;
 use std::sync::{Arc, Barrier};
 
@@ -395,7 +394,6 @@ pub struct Smmuv3State {
     eventq_base: u64,
     eventq_prod: u32,
     eventq_cons: u32,
-    stream_ids: BTreeSet<u32>,
 }
 
 /// ARM SMMUv3 device
@@ -428,7 +426,6 @@ pub struct Smmuv3 {
     eventq_prod: u32,
     eventq_cons: u32,
 
-    stream_ids: BTreeSet<u32>,
     restored: bool,
 
     mem: GuestMemory,
@@ -479,7 +476,6 @@ impl Smmuv3 {
             eventq_base: state.eventq_base,
             eventq_prod: state.eventq_prod,
             eventq_cons: state.eventq_cons,
-            stream_ids: state.stream_ids,
             restored,
             mem,
             interrupts,
@@ -515,7 +511,6 @@ impl Smmuv3 {
             eventq_base: self.eventq_base,
             eventq_prod: self.eventq_prod,
             eventq_cons: self.eventq_cons,
-            stream_ids: self.stream_ids.clone(),
         }
     }
 
@@ -846,7 +841,9 @@ impl Smmuv3 {
     }
 
     fn handle_cfgi_ste(&mut self, sid: u32) -> Result<(), Error> {
-        self.stream_ids.insert(sid);
+        if !self.backend.has_device(sid) {
+            return Ok(());
+        }
         self.configure_stream(sid)
     }
 
@@ -877,7 +874,7 @@ impl Smmuv3 {
     }
 
     fn configure_all_streams(&mut self) -> Result<(), Error> {
-        for sid in self.stream_ids.clone() {
+        for sid in self.backend.device_ids() {
             self.configure_stream(sid)?;
         }
 
@@ -1144,6 +1141,10 @@ mod tests {
             })
         }
 
+        fn device_ids(&self) -> Vec<u32> {
+            Vec::new()
+        }
+
         fn install_table_entry(
             &self,
             _device_id: u32,
@@ -1279,6 +1280,10 @@ mod tests {
             })
         }
 
+        fn device_ids(&self) -> Vec<u32> {
+            Vec::new()
+        }
+
         fn install_table_entry(
             &self,
             _device_id: u32,
@@ -1320,6 +1325,10 @@ mod tests {
                 idr: *self.idr.lock().unwrap(),
                 ats_supported: *self.ats_supported.lock().unwrap(),
             })
+        }
+
+        fn device_ids(&self) -> Vec<u32> {
+            Vec::new()
         }
 
         fn install_table_entry(
@@ -1686,12 +1695,14 @@ mod tests {
     }
 
     struct RecordingBackend {
+        device_ids: Vec<u32>,
         actions: Mutex<Vec<StreamAction>>,
     }
 
     impl RecordingBackend {
-        fn new() -> Arc<Self> {
+        fn new(device_ids: Vec<u32>) -> Arc<Self> {
             Arc::new(Self {
+                device_ids,
                 actions: Mutex::new(Vec::new()),
             })
         }
@@ -1707,6 +1718,10 @@ mod tests {
                 idr: [0; 6],
                 ats_supported: false,
             })
+        }
+
+        fn device_ids(&self) -> Vec<u32> {
+            self.device_ids.clone()
         }
 
         fn install_table_entry(
@@ -1781,7 +1796,7 @@ mod tests {
             )
             .unwrap();
 
-        let backend = RecordingBackend::new();
+        let backend = RecordingBackend::new(vec![0, 1]);
         let group = || Arc::new(NoopInterrupts) as Arc<dyn InterruptSourceGroup>;
         let mut smmuv3 = Smmuv3::new(
             "smmuv3".to_string(),
@@ -1807,11 +1822,35 @@ mod tests {
         smmuv3.write_reg(CR0, u64::from(CR0_SMMUEN), 4).unwrap();
 
         assert_eq!(smmuv3.ste_address(0).unwrap(), Some(l2_base));
-        smmuv3.configure_stream(0).unwrap();
-        smmuv3.configure_stream(1).unwrap();
         assert_eq!(
             backend.take_actions(),
             vec![StreamAction::Blocking(0), StreamAction::Blocking(1)]
         );
+    }
+
+    #[test]
+    fn test_cfgi_ste_ignores_unattached_sids() {
+        let mem = GuestMemory::from_ranges(&[(GuestAddress(0), 0x1_0000)]).unwrap();
+        let backend = RecordingBackend::new(vec![4]);
+        let group = || Arc::new(NoopInterrupts) as Arc<dyn InterruptSourceGroup>;
+        let mut smmuv3 = Smmuv3::new(
+            "smmuv3".to_string(),
+            mem,
+            Smmuv3Interrupts {
+                event: group(),
+                gerror: group(),
+                sync: group(),
+                cmdqv_error: None,
+            },
+            Arc::clone(&backend) as Arc<dyn PhysicalIommu>,
+            None,
+            None,
+        );
+
+        smmuv3.handle_cfgi_ste(0x1234_5678).unwrap();
+        assert!(backend.take_actions().is_empty());
+
+        smmuv3.handle_cfgi_ste(4).unwrap();
+        assert_eq!(backend.take_actions(), vec![StreamAction::Passthrough(4)]);
     }
 }

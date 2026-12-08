@@ -51,6 +51,12 @@ pub trait HwQueueGuard: Send {}
 pub trait PhysicalIommu: Send + Sync {
     fn hw_info(&self) -> Result<HwInfo, Error>;
 
+    fn device_ids(&self) -> Vec<u32>;
+
+    fn has_device(&self, device_id: u32) -> bool {
+        self.device_ids().contains(&device_id)
+    }
+
     fn install_table_entry(&self, device_id: u32, entry: TableEntry) -> Result<(), Error>;
 
     fn set_passthrough(&self, device_id: u32) -> Result<(), Error>;

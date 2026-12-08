@@ -520,6 +520,10 @@ mod tests {
             Ok(())
         }
 
+        fn device_ids(&self) -> Vec<u32> {
+            Vec::new()
+        }
+
         fn allocate_hw_queue(
             &self,
             index: u32,
