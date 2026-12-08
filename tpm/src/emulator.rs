@@ -8,7 +8,7 @@ use std::os::unix::io::AsRawFd;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::result;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use log::{debug, error};
 use thiserror::Error;
@@ -20,7 +20,8 @@ use crate::{
 };
 
 const TPM_REQ_HDR_SIZE: usize = 10;
-const TPM_DATA_SOCKET_READ_TIMEOUT: Duration = Duration::from_millis(100);
+const TPM_CONTROL_CMD_TIMEOUT: Duration = Duration::from_secs(5);
+const TPM_STARTUP_TIMEOUT: Duration = Duration::from_secs(5);
 const TPM_RC_INITIALIZE: u32 = 0x100;
 const TPM2_STARTUP_CLEAR: [u8; 12] = [
     0x80, 0x01, // TPM_ST_NO_SESSIONS
@@ -33,6 +34,66 @@ fn startup_response_is_ok(response_code: u32) -> bool {
     response_code == TPM_SUCCESS || response_code == TPM_RC_INITIALIZE
 }
 
+fn remaining_timeout(deadline: Instant) -> io::Result<Duration> {
+    deadline
+        .checked_duration_since(Instant::now())
+        .filter(|d| !d.is_zero())
+        .map(|d| d.max(Duration::from_micros(1)))
+        .ok_or_else(|| io::Error::from(io::ErrorKind::TimedOut))
+}
+
+fn write_all_with_deadline(
+    mut stream: &UnixStream,
+    buf: &[u8],
+    deadline: Instant,
+) -> io::Result<()> {
+    let mut written = 0;
+    while written < buf.len() {
+        stream.set_write_timeout(Some(remaining_timeout(deadline)?))?;
+        match stream.write(&buf[written..]) {
+            Ok(0) => return Err(io::ErrorKind::WriteZero.into()),
+            Ok(n) => written += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+fn read_exact_with_deadline(
+    mut stream: &UnixStream,
+    buf: &mut [u8],
+    deadline: Instant,
+) -> io::Result<()> {
+    let mut total = 0;
+    while total < buf.len() {
+        stream.set_read_timeout(Some(remaining_timeout(deadline)?))?;
+        match stream.read(&mut buf[total..]) {
+            Ok(0) => return Err(io::ErrorKind::UnexpectedEof.into()),
+            Ok(n) => total += n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut
+                ) =>
+            {
+                return Err(io::ErrorKind::TimedOut.into());
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 /* capability flags returned by PTM_GET_CAPABILITY */
 const PTM_CAP_INIT: u64 = 1;
 const PTM_CAP_SHUTDOWN: u64 = 1 << 1;
@@ -43,18 +104,6 @@ const PTM_CAP_RESET_TPMESTABLISHED: u64 = 1 << 7;
 const PTM_CAP_STOP: u64 = 1 << 10;
 const PTM_CAP_SET_DATAFD: u64 = 1 << 12;
 const PTM_CAP_SET_BUFFERSIZE: u64 = 1 << 13;
-
-///Check if the input command is selftest
-pub fn is_selftest(input: &[u8]) -> bool {
-    if input.len() >= TPM_REQ_HDR_SIZE {
-        let ordinal: &[u8; 4] = input[6..6 + 4]
-            .as_array()
-            .expect("slice with incorrect length");
-
-        return u32::from_ne_bytes(*ordinal).to_be() == 0x143;
-    }
-    false
-}
 
 #[derive(Error, Debug)]
 pub enum Error {
@@ -102,25 +151,20 @@ pub enum Error {
     SendCommand(#[source] io::Error),
     #[error("Failed to receive TPM response over data fd")]
     ReceiveResponse(#[source] io::Error),
-    #[error("Self test response should have at least 10 bytes, got {0}")]
-    SelfTestShortResponse(usize),
+    #[error("Invalid TPM response size: {0}")]
+    InvalidResponseSize(usize),
     #[error("TPM2_Startup(CLEAR) returned error code {0:#X}")]
     StartupClearFailed(u32),
 }
 
 type Result<T> = result::Result<T, Error>;
 
-pub struct BackendCmd<'a> {
-    // This buffer is used for both input and output.
-    // When used for input, the length of the data is input_len.
-    pub buffer: &'a mut [u8],
-    pub input_len: usize,
-}
-
 pub struct Emulator {
     caps: PtmCap, /* capabilities of the TPM */
     control_socket: SocketDev,
     data_socket: Option<UnixStream>,
+    control_timeout: Duration,
+    startup_timeout: Duration,
     established_bit_cached: bool,
     established_bit: bool,
 }
@@ -146,6 +190,8 @@ impl Emulator {
             caps: 0,
             control_socket: socket,
             data_socket: None,
+            control_timeout: TPM_CONTROL_CMD_TIMEOUT,
+            startup_timeout: TPM_STARTUP_TIMEOUT,
             established_bit_cached: false,
             established_bit: false,
         };
@@ -185,9 +231,6 @@ impl Emulator {
             data_socket.as_raw_fd()
         );
 
-        data_socket
-            .set_read_timeout(Some(TPM_DATA_SOCKET_READ_TIMEOUT))
-            .map_err(Error::PrepareDataFd)?;
         self.control_socket.set_datafd(data_socket.as_raw_fd());
         self.data_socket = Some(data_socket);
         Ok(())
@@ -231,6 +274,14 @@ impl Emulator {
     ) -> Result<()> {
         debug!("Control Cmd to send : {cmd:02X?}");
 
+        // The largest response is 16 bytes so far.
+        if msg_len_out > 16 {
+            return Err(Error::ControlCmdResponseTooLarge {
+                cmd,
+                wanted: msg_len_out,
+            });
+        }
+
         let cmd_no = (cmd as u32).to_be_bytes();
         let n = size_of::<u32>() + msg_len_in;
 
@@ -243,21 +294,19 @@ impl Emulator {
         buf.extend(converted_req);
         debug!("full Control request {buf:02X?}");
 
-        let written = self
-            .control_socket
-            .write(&buf)
-            .map_err(|source| Error::ControlCmdWrite { cmd, source })?;
+        let deadline = Instant::now() + self.control_timeout;
+
+        let written = match self.control_socket.write(&buf, deadline) {
+            Ok(n) => n,
+            Err(source) => {
+                self.control_socket.disconnect();
+                return Err(Error::ControlCmdWrite { cmd, source });
+            }
+        };
 
         if written < buf.len() {
+            self.control_socket.disconnect();
             return Err(Error::ControlCmdTruncatedWrite(cmd));
-        }
-
-        // The largest response is 16 bytes so far.
-        if msg_len_out > 16 {
-            return Err(Error::ControlCmdResponseTooLarge {
-                cmd,
-                wanted: msg_len_out,
-            });
         }
 
         let mut output = [0u8; 16];
@@ -274,9 +323,13 @@ impl Emulator {
         // first read the 4-byte result code, and only read the remainder of
         // `msg_len_out` if the command succeeded.
         let result_len = size_of::<u32>();
-        self.control_socket
-            .read_exact(&mut output, result_len)
-            .map_err(|source| Error::ControlCmdRead { cmd, source })?;
+        if let Err(source) = self
+            .control_socket
+            .read_exact(&mut output, result_len, deadline)
+        {
+            self.control_socket.disconnect();
+            return Err(Error::ControlCmdRead { cmd, source });
+        }
 
         let result_code = u32::from_be_bytes(*output[0..result_len].as_array().unwrap());
         if result_code != TPM_SUCCESS {
@@ -291,9 +344,14 @@ impl Emulator {
         }
 
         let read_size = if msg_len_out > result_len {
-            self.control_socket
-                .read_exact(&mut output[result_len..], msg_len_out - result_len)
-                .map_err(|source| Error::ControlCmdRead { cmd, source })?;
+            if let Err(source) = self.control_socket.read_exact(
+                &mut output[result_len..],
+                msg_len_out - result_len,
+                deadline,
+            ) {
+                self.control_socket.disconnect();
+                return Err(Error::ControlCmdRead { cmd, source });
+            }
             msg_len_out
         } else {
             result_len
@@ -345,36 +403,32 @@ impl Emulator {
         self.established_bit
     }
 
-    /// Function to write to data socket and read the response from it
-    fn deliver_request(&mut self, cmd: &mut BackendCmd) -> Result<()> {
-        let isselftest = is_selftest(&cmd.buffer[0..cmd.input_len]);
-
-        debug!(
-            "Send cmd: {:02X?}  of len {:?} on data_ioc ",
-            cmd.buffer, cmd.input_len
-        );
-
-        let mut data_socket = self
+    fn exchange_startup_cmd(&self, cmd: &[u8], resp: &mut [u8]) -> Result<usize> {
+        let data_socket = self
             .data_socket
             .as_ref()
             .ok_or(Error::DataSocketNotPrepared)?;
-        data_socket
-            .write_all(&cmd.buffer[..cmd.input_len])
-            .map_err(Error::SendCommand)?;
+        let deadline = Instant::now() + self.startup_timeout;
 
-        let output_len = data_socket
-            .read(cmd.buffer)
+        write_all_with_deadline(data_socket, cmd, deadline).map_err(Error::SendCommand)?;
+        read_exact_with_deadline(data_socket, &mut resp[..TPM_REQ_HDR_SIZE], deadline)
             .map_err(Error::ReceiveResponse)?;
-        debug!(
-            "response = {:02X?} len = {:?} selftest = {:?}",
-            cmd.buffer, output_len, isselftest
-        );
 
-        if isselftest && output_len < 10 {
-            return Err(Error::SelfTestShortResponse(output_len));
+        let response_size = u32::from_be_bytes(*resp[2..6].as_array().unwrap()) as usize;
+        if response_size < TPM_REQ_HDR_SIZE || response_size > resp.len() {
+            return Err(Error::InvalidResponseSize(response_size));
         }
 
-        Ok(())
+        if response_size > TPM_REQ_HDR_SIZE {
+            read_exact_with_deadline(
+                data_socket,
+                &mut resp[TPM_REQ_HDR_SIZE..response_size],
+                deadline,
+            )
+            .map_err(Error::ReceiveResponse)?;
+        }
+
+        Ok(response_size)
     }
 
     /// Sends a command without waiting for its response.
@@ -457,15 +511,10 @@ impl Emulator {
     }
 
     fn tpm2_startup_clear(&mut self) -> Result<()> {
-        let mut buffer = TPM2_STARTUP_CLEAR;
-        let mut cmd = BackendCmd {
-            buffer: &mut buffer,
-            input_len: TPM2_STARTUP_CLEAR.len(),
-        };
+        let mut resp = [0u8; TPM_CRB_BUFFER_MAX];
+        self.exchange_startup_cmd(&TPM2_STARTUP_CLEAR, &mut resp)?;
 
-        self.deliver_request(&mut cmd)?;
-
-        let response_code = u32::from_be_bytes(*buffer[6..10].as_array().unwrap());
+        let response_code = u32::from_be_bytes(*resp[6..10].as_array().unwrap());
         if !startup_response_is_ok(response_code) {
             return Err(Error::StartupClearFailed(response_code));
         }
@@ -488,7 +537,21 @@ impl Emulator {
 
 #[cfg(test)]
 mod tests {
+    use std::thread;
+
     use super::*;
+
+    fn test_emulator(control: UnixStream, data: UnixStream, timeout: Duration) -> Emulator {
+        Emulator {
+            caps: 0,
+            control_socket: SocketDev::from_stream(control),
+            data_socket: Some(data),
+            control_timeout: timeout,
+            startup_timeout: timeout,
+            established_bit_cached: false,
+            established_bit: false,
+        }
+    }
 
     #[test]
     fn test_startup_response_accepts_success_and_initialized() {
@@ -499,5 +562,137 @@ mod tests {
     #[test]
     fn test_startup_response_rejects_other_errors() {
         assert!(!startup_response_is_ok(0x101));
+    }
+
+    #[test]
+    fn test_startup_clear_frames_partial_response() {
+        let (ctrl, _ctrl_peer) = UnixStream::pair().unwrap();
+        let (data, mut data_peer) = UnixStream::pair().unwrap();
+        let mut emu = test_emulator(ctrl, data, Duration::from_secs(2));
+
+        let peer = thread::spawn(move || {
+            let mut req = [0u8; 12];
+            data_peer.read_exact(&mut req).unwrap();
+            assert_eq!(req, TPM2_STARTUP_CLEAR);
+            // Send a 12 byte framed TPM response in small chunks.
+            let resp = [
+                0x80, 0x01, 0x00, 0x00, 0x00, 0x0c, 0x00, 0x00, 0x00, 0x00, 0xde, 0xad,
+            ];
+            for chunk in resp.chunks(3) {
+                data_peer.write_all(chunk).unwrap();
+                thread::sleep(Duration::from_millis(5));
+            }
+        });
+
+        emu.tpm2_startup_clear().unwrap();
+        peer.join().unwrap();
+    }
+
+    #[test]
+    fn test_startup_clear_rejects_eof_bad_size_and_timeout() {
+        // Premature EOF
+        let (ctrl, _ctrl_peer) = UnixStream::pair().unwrap();
+        let (data, mut data_peer) = UnixStream::pair().unwrap();
+        let mut emu = test_emulator(ctrl, data, Duration::from_millis(200));
+        let peer = thread::spawn(move || {
+            let mut req = [0u8; 12];
+            data_peer.read_exact(&mut req).unwrap();
+            data_peer.write_all(&[0x80, 0x01, 0x00, 0x00]).unwrap();
+        });
+        assert!(matches!(
+            emu.tpm2_startup_clear(),
+            Err(Error::ReceiveResponse(e)) if e.kind() == io::ErrorKind::UnexpectedEof
+        ));
+        peer.join().unwrap();
+
+        // Invalid declared size (< 10)
+        let (ctrl, _ctrl_peer) = UnixStream::pair().unwrap();
+        let (data, mut data_peer) = UnixStream::pair().unwrap();
+        let mut emu = test_emulator(ctrl, data, Duration::from_millis(200));
+        let peer = thread::spawn(move || {
+            let mut req = [0u8; 12];
+            data_peer.read_exact(&mut req).unwrap();
+            data_peer
+                .write_all(&[0x80, 0x01, 0x00, 0x00, 0x00, 0x04, 0x00, 0x00, 0x00, 0x00])
+                .unwrap();
+        });
+        assert!(matches!(
+            emu.tpm2_startup_clear(),
+            Err(Error::InvalidResponseSize(4))
+        ));
+        peer.join().unwrap();
+
+        // Deadline expiry
+        let (ctrl, _ctrl_peer) = UnixStream::pair().unwrap();
+        let (data, _data_peer) = UnixStream::pair().unwrap();
+        let mut emu = test_emulator(ctrl, data, Duration::from_millis(40));
+        assert!(matches!(
+            emu.tpm2_startup_clear(),
+            Err(Error::ReceiveResponse(e)) if e.kind() == io::ErrorKind::TimedOut
+        ));
+    }
+
+    #[test]
+    fn test_control_cmd_framing_error_and_disconnect_on_timeout() {
+        let (ctrl, mut ctrl_peer) = UnixStream::pair().unwrap();
+        let (data, _data_peer) = UnixStream::pair().unwrap();
+        let mut emu = test_emulator(ctrl, data, Duration::from_millis(50));
+
+        let peer = thread::spawn(move || {
+            let mut req = [0u8; 4];
+            // 1. 4 byte error reply keeps stream synchronised.
+            ctrl_peer.read_exact(&mut req).unwrap();
+            ctrl_peer.write_all(&0x0au32.to_be_bytes()).unwrap();
+
+            // 2. Partial delivery of an 8 byte PtmEst reply succeeds.
+            ctrl_peer.read_exact(&mut req).unwrap();
+            ctrl_peer.write_all(&[0, 0, 0, 0]).unwrap();
+            thread::sleep(Duration::from_millis(5));
+            ctrl_peer.write_all(&[1, 0, 0, 0]).unwrap();
+
+            // 3. Stall on third command so the client times out.
+            ctrl_peer.read_exact(&mut req).unwrap();
+            thread::sleep(Duration::from_millis(120));
+        });
+
+        let mut est = PtmEst::new();
+        assert!(matches!(
+            emu.run_control_cmd(
+                Commands::CmdGetTpmEstablished,
+                &mut est,
+                0,
+                2 * size_of::<u32>()
+            ),
+            Err(Error::ControlCmdFailed { code: 0x0a, .. })
+        ));
+
+        let mut est = PtmEst::new();
+        emu.run_control_cmd(
+            Commands::CmdGetTpmEstablished,
+            &mut est,
+            0,
+            2 * size_of::<u32>(),
+        )
+        .unwrap();
+        assert_eq!(est.resp.bit, 1);
+
+        let mut res: PtmResult = 0;
+        assert!(matches!(
+            emu.run_control_cmd(Commands::CmdStop, &mut res, 0, size_of::<u32>()),
+            Err(Error::ControlCmdRead {
+                source: socket::Error::Timeout,
+                ..
+            })
+        ));
+        // Control socket was invalidated on timeout so later calls fail immediately.
+        assert!(matches!(
+            emu.run_control_cmd(Commands::CmdStop, &mut res, 0, size_of::<u32>()),
+            Err(Error::ControlCmdWrite {
+                source: socket::Error::NotInitialised,
+                ..
+            })
+        ));
+
+        peer.join().unwrap();
     }
 }

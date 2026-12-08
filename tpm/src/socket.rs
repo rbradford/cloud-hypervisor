@@ -8,6 +8,7 @@ use std::os::unix::io::{AsRawFd, OwnedFd, RawFd};
 use std::os::unix::net::UnixStream;
 use std::path::Path;
 use std::result;
+use std::time::{Duration, Instant};
 
 use log::debug;
 use thiserror::Error;
@@ -30,8 +31,18 @@ pub enum Error {
     ReadFromSocket(#[source] io::Error),
     #[error("Failed to write to TPM socket")]
     WriteToSocket(#[source] ErrnoError),
+    #[error("TPM socket operation timed out")]
+    Timeout,
 }
 type Result<T> = result::Result<T, Error>;
+
+fn remaining_timeout(deadline: Instant) -> Result<Duration> {
+    deadline
+        .checked_duration_since(Instant::now())
+        .filter(|d| !d.is_zero())
+        .map(|d| d.max(Duration::from_micros(1)))
+        .ok_or(Error::Timeout)
+}
 
 #[derive(PartialEq)]
 enum SocketDevState {
@@ -86,6 +97,25 @@ impl SocketDev {
         Ok(())
     }
 
+    #[cfg(test)]
+    pub(crate) fn from_stream(stream: UnixStream) -> Self {
+        let control_fd = stream.as_raw_fd();
+        Self {
+            state: SocketDevState::Connected,
+            stream: Some(stream),
+            write_msgfd: None,
+            control_fd,
+            data_fd: -1,
+        }
+    }
+
+    pub fn disconnect(&mut self) {
+        self.stream = None;
+        self.write_msgfd = None;
+        self.control_fd = -1;
+        self.state = SocketDevState::Disconnected;
+    }
+
     pub fn set_datafd(&mut self, fd: RawFd) {
         self.data_fd = fd;
     }
@@ -94,53 +124,63 @@ impl SocketDev {
         self.write_msgfd = Some(fd);
     }
 
-    pub fn send_full(&self, buf: &[u8]) -> Result<usize> {
-        let mut stream = self.stream.as_ref().unwrap();
-        let Some(fd) = &self.write_msgfd else {
-            stream
-                .write_all(buf)
-                .map_err(|e| Error::WriteToSocket(e.into()))?;
-            return Ok(buf.len());
-        };
-        stream
-            .send_with_fd(buf, fd.as_raw_fd())
-            .map_err(Error::WriteToSocket)
-    }
-
-    pub fn write(&mut self, buf: &[u8]) -> Result<usize> {
-        if self.stream.is_none() {
+    pub fn write(&mut self, buf: &[u8], deadline: Instant) -> Result<usize> {
+        let Some(mut stream) = self.stream.as_ref() else {
             return Err(Error::NotInitialised);
+        };
+        if !matches!(self.state, SocketDevState::Connected) {
+            return Err(Error::NotConnected);
         }
 
-        if matches!(self.state, SocketDevState::Connected) {
-            let ret = self.send_full(buf)?;
-            // swtpm will receive data Fd after a successful send
-            // Reset cached write_msgfd after a successful send
-            // Ideally, write_msgfd is reset after first Ctrl Command
-            if ret > 0 {
-                self.write_msgfd = None;
+        let mut written = 0usize;
+        if let Some(fd) = &self.write_msgfd {
+            let sent = loop {
+                let rem = remaining_timeout(deadline)?;
+                stream
+                    .set_write_timeout(Some(rem))
+                    .map_err(|e| Error::WriteToSocket(e.into()))?;
+                match stream.send_with_fd(buf, fd.as_raw_fd()) {
+                    Ok(n) => break n,
+                    Err(e) => match io::Error::from_raw_os_error(e.errno()).kind() {
+                        ErrorKind::Interrupted => continue,
+                        ErrorKind::WouldBlock | ErrorKind::TimedOut => return Err(Error::Timeout),
+                        _ => return Err(Error::WriteToSocket(e)),
+                    },
+                }
+            };
+            if sent == 0 {
+                return Ok(0);
             }
-            Ok(ret)
-        } else {
-            Err(Error::NotConnected)
+            written = sent;
+            self.write_msgfd = None;
         }
+
+        while written < buf.len() {
+            let rem = remaining_timeout(deadline)?;
+            stream
+                .set_write_timeout(Some(rem))
+                .map_err(|e| Error::WriteToSocket(e.into()))?;
+            match stream.write(&buf[written..]) {
+                Ok(0) => break,
+                Ok(n) => written += n,
+                Err(ref e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(ref e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                    return Err(Error::Timeout);
+                }
+                Err(e) => return Err(Error::WriteToSocket(e.into())),
+            }
+        }
+
+        Ok(written)
     }
 
-    pub fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
-        let Some(mut socket) = self.stream.as_ref() else {
-            return Err(Error::NotInitialised);
-        };
-        let size: usize = socket.read(buf).map_err(Error::ReadFromSocket)?;
-        Ok(size)
-    }
-
-    /// Read exactly `expected` bytes from the socket into `buf[0..expected]`.
-    ///
-    /// swtpm may split a control response into multiple writes on the
-    /// underlying SOCK_STREAM, so a single `read()` is not guaranteed to
-    /// return the full response in one shot. This helper loops until the
-    /// expected number of bytes have been collected (or an error is hit).
-    pub fn read_exact(&mut self, buf: &mut [u8], expected: usize) -> Result<usize> {
+    /// Read exactly `expected` bytes from the socket into `buf[0..expected]` before `deadline`.
+    pub fn read_exact(
+        &mut self,
+        buf: &mut [u8],
+        expected: usize,
+        deadline: Instant,
+    ) -> Result<usize> {
         let Some(mut socket) = self.stream.as_ref() else {
             return Err(Error::NotInitialised);
         };
@@ -152,6 +192,10 @@ impl SocketDev {
         }
         let mut total = 0usize;
         while total < expected {
+            let rem = remaining_timeout(deadline)?;
+            socket
+                .set_read_timeout(Some(rem))
+                .map_err(Error::ReadFromSocket)?;
             match socket.read(&mut buf[total..expected]) {
                 Ok(0) => {
                     return Err(Error::UnexpectedEof {
@@ -161,6 +205,9 @@ impl SocketDev {
                 }
                 Ok(n) => total += n,
                 Err(ref e) if e.kind() == ErrorKind::Interrupted => continue,
+                Err(ref e) if matches!(e.kind(), ErrorKind::WouldBlock | ErrorKind::TimedOut) => {
+                    return Err(Error::Timeout);
+                }
                 Err(e) => return Err(Error::ReadFromSocket(e)),
             }
         }
