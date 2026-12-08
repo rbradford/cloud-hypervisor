@@ -2067,9 +2067,21 @@ impl VfioCommon {
     fn update_msix_capabilities(&mut self, offset: u64, data: &[u8]) -> Result<(), VfioPciError> {
         match self.interrupt.update_msix(offset, data) {
             Some(InterruptUpdateAction::EnableMsix) => {
-                // Disable INTx before we can enable MSI-X
+                let intx_was_enabled = self.interrupt.intx_in_use();
                 self.disable_intx();
-                self.enable_msix()?;
+                if let Err(e) = self.enable_msix() {
+                    if let Some(msix) = &mut self.interrupt.msix
+                        && msix.enabled_vectors.lock().unwrap().is_none()
+                    {
+                        let msg_ctl = msix.cap.msg_ctl & !0x8000;
+                        msix.cap.set_msg_ctl(msg_ctl);
+                        msix.bar.set_msg_ctl(msg_ctl);
+                        if intx_was_enabled && let Err(err) = self.enable_intx() {
+                            error!("Could not restore INTx: {err}");
+                        }
+                    }
+                    return Err(e);
+                }
             }
             Some(InterruptUpdateAction::DisableMsix) => {
                 // Fallback onto INTx when disabling MSI-X
@@ -2183,19 +2195,15 @@ impl VfioCommon {
     }
 
     fn write_non_bar_config_register(&mut self, reg_idx: usize, offset: u64, data: &[u8]) -> bool {
-        let device_writes = match self.patches.get_mut(&reg_idx) {
-            Some(patch) => {
-                let device_writes = patch.write(offset, data);
+        if let Some(patch) = self.patches.get_mut(&reg_idx)
+            && patch.mask == u32::MAX
+        {
+            patch.write(offset, data);
+            return false;
+        }
 
-                if patch.mask == 0xffff_ffff {
-                    return false;
-                }
-
-                device_writes
-            }
-            None => vec![(offset, data)],
-        };
-
+        let mut data = data;
+        let mut corrected = [0; PCI_CONFIG_REGISTER_SIZE];
         let reg = (reg_idx * PCI_CONFIG_REGISTER_SIZE) as u64;
 
         // If the MSI or MSI-X capabilities are accessed, we need to
@@ -2213,6 +2221,19 @@ impl VfioCommon {
                 PciCapabilityId::MsiX => {
                     if let Err(e) = self.update_msix_capabilities(cap_offset, data) {
                         error!("Could not update MSI-X capabilities: {e}");
+                        // Do not forward an Enable bit that was rolled back.
+                        if self
+                            .interrupt
+                            .msix
+                            .as_ref()
+                            .is_some_and(|m| !m.cap.enabled())
+                            && matches!((cap_offset, data.len()), (0, 4) | (2, 2) | (3, 1))
+                        {
+                            let bytes = &mut corrected[..data.len()];
+                            bytes.copy_from_slice(data);
+                            bytes[data.len() - 1] &= !0x80;
+                            data = bytes;
+                        }
                     }
                 }
                 _ => {}
@@ -2227,6 +2248,10 @@ impl VfioCommon {
         // enabling this bit, we first need to enable the MSI interrupts with
         // VFIO through VFIO_DEVICE_SET_IRQS ioctl, and only after we can write
         // to the device region to update the MSI Enable bit.
+        let device_writes = match self.patches.get_mut(&reg_idx) {
+            Some(patch) => patch.write(offset, data),
+            None => vec![(offset, data)],
+        };
         for (offset, data) in device_writes {
             self.vfio_wrapper.write_config((reg + offset) as u32, data);
         }
@@ -2331,6 +2356,12 @@ impl VfioCommon {
 
         // The config register read comes from the VFIO device itself.
         let mut value = self.vfio_wrapper.read_config_dword((reg_idx * 4) as u32) & mask;
+
+        if let Some(msix) = &self.interrupt.msix
+            && reg_idx * 4 == msix.cap_offset as usize
+        {
+            value = (value & 0x3fff_ffff) | (u32::from(msix.cap.msg_ctl & 0xc000) << 16);
+        }
 
         if let Some(config_patch) = self.patches.get(&reg_idx) {
             value = (value & !config_patch.mask) | config_patch.patch;
@@ -3917,6 +3948,7 @@ mod tests {
 
     struct MockMsixVfio {
         supports_resize: bool,
+        config_writes: Mutex<Vec<(u64, Vec<u8>)>>,
         requests: Mutex<Vec<(u32, Vec<bool>)>>,
         fail_at: Mutex<Option<u32>>,
     }
@@ -3942,6 +3974,10 @@ mod tests {
             start: u32,
             fds: &[Option<&EventFd>],
         ) -> Result<(), VfioError> {
+            if index == VFIO_PCI_INTX_IRQ_INDEX {
+                assert_eq!(fds.len(), 1);
+                return Ok(());
+            }
             assert_eq!(index, VFIO_PCI_MSIX_IRQ_INDEX);
             let mut fail_at = self.fail_at.lock().unwrap();
             if *fail_at == Some(start) {
@@ -3958,13 +3994,24 @@ mod tests {
         }
 
         fn disable_irq(&self, index: u32) -> Result<(), VfioError> {
+            if index == VFIO_PCI_INTX_IRQ_INDEX {
+                return Ok(());
+            }
             assert_eq!(index, VFIO_PCI_MSIX_IRQ_INDEX);
             self.requests.lock().unwrap().push((0, Vec::new()));
             Ok(())
         }
 
         fn reset(&self) {}
-        fn region_write(&self, _: u32, _: u64, _: &[u8]) {}
+        fn region_read(&self, _: u32, _: u64, data: &mut [u8]) {
+            data.fill(0);
+        }
+        fn region_write(&self, _: u32, offset: u64, data: &[u8]) {
+            self.config_writes
+                .lock()
+                .unwrap()
+                .push((offset, data.to_vec()));
+        }
     }
 
     fn test_msix_common(
@@ -3973,6 +4020,7 @@ mod tests {
     ) -> (VfioCommon, Arc<MockMsixVfio>) {
         let vfio = Arc::new(MockMsixVfio {
             supports_resize,
+            config_writes: Mutex::default(),
             requests: Mutex::new(Vec::new()),
             fail_at: Mutex::new(None),
         });
@@ -4060,6 +4108,10 @@ mod tests {
                 .update_msix_capabilities(2, &0x8000u16.to_le_bytes())
                 .is_err()
         );
+        assert_eq!(common.read_config_register(0xb0 / 4) >> 31, 0);
+        common
+            .update_msix_capabilities(2, &0x8000u16.to_le_bytes())
+            .unwrap();
         *vfio.fail_at.lock().unwrap() = Some(100);
         common.write_bar(0, 0x1000 + 100 * 16 + 8, &0u64.to_le_bytes());
         assert_eq!(*vfio.requests.lock().unwrap(), vec![(0, vec![false])]);
@@ -4095,6 +4147,35 @@ mod tests {
                 (300, vec![true])
             ]
         );
+    }
+
+    #[test]
+    fn failed_bulk_msix_enable_restores_interrupt_mode() {
+        for intx_enabled in [false, true] {
+            let (mut common, vfio) = test_msix_common(false, 4);
+            common.interrupt.intx = Some(VfioIntx {
+                interrupt_source_group: Arc::clone(
+                    &common
+                        .interrupt
+                        .msix
+                        .as_ref()
+                        .unwrap()
+                        .interrupt_source_group,
+                ),
+                enabled: intx_enabled,
+            });
+            *vfio.fail_at.lock().unwrap() = Some(0);
+            let ctl = 0xc000u16.to_le_bytes();
+            common.write_config_register(0xb0 / 4, 2, &ctl);
+            assert_eq!(*vfio.config_writes.lock().unwrap(), [(0xb2, vec![0, 0x40])]);
+            assert_eq!(common.read_config_register(0xb0 / 4) >> 30, 1);
+            assert_eq!(common.interrupt.intx_in_use(), intx_enabled);
+
+            common.update_msix_capabilities(2, &ctl).unwrap();
+            assert_eq!(common.read_config_register(0xb0 / 4) >> 30, 3);
+            assert!(!common.interrupt.intx_in_use());
+            assert_eq!(*vfio.requests.lock().unwrap(), [(0, vec![true; 4])]);
+        }
     }
 
     #[test]
@@ -4480,6 +4561,22 @@ mod tests {
             let start = offset as usize;
             space[start..start + data.len()].copy_from_slice(data);
         }
+    }
+
+    #[test]
+    fn msix_control_reads_emulated_enable_and_mask() {
+        let (mut common, _) = test_msix_common(true, 4);
+        common
+            .update_msix_capabilities(2, &0xc000u16.to_le_bytes())
+            .unwrap();
+        let mock = MockConfigSpace::new(&[]);
+        mock.write_config_dword(0xb0, 0x0003_4011);
+        common.vfio_wrapper = Arc::clone(&mock) as Arc<dyn Vfio>;
+        assert_eq!(common.read_config_register(0xb0 / 4), 0xc003_4011);
+
+        common.interrupt.update_msix(2, &0u16.to_le_bytes());
+        mock.write_config_dword(0xb0, 0xc003_4011);
+        assert_eq!(common.read_config_register(0xb0 / 4), 0x0003_4011);
     }
 
     #[test]
