@@ -96,7 +96,9 @@ impl BusDevice for AcpiShutdownDevice {
         const S5_SLEEP_VALUE: u8 = 5;
         const SLEEP_STATUS_EN_BIT: u8 = 5;
         const SLEEP_VALUE_BIT: u8 = 2;
-        if data[0] == (S5_SLEEP_VALUE << SLEEP_VALUE_BIT) | (1 << SLEEP_STATUS_EN_BIT) {
+        let slp_typ = (data[0] >> SLEEP_VALUE_BIT) & 0x7;
+        let slp_en = (data[0] & (1 << SLEEP_STATUS_EN_BIT)) != 0;
+        if slp_en && slp_typ == S5_SLEEP_VALUE {
             info!("ACPI Shutdown signalled");
             if let Err(e) = self.guest_exit_evt.write(1) {
                 error!("Error triggering ACPI shutdown event: {e}");
