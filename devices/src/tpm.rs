@@ -227,19 +227,6 @@ fn locality_from_addr(addr: u32) -> u8 {
     (addr >> 12) as u8
 }
 
-fn update_reg(regs: &mut [u32; TPM_CRB_R_MAX], offset: u32, data: &[u8]) -> u32 {
-    let reg_offset = (offset & !0x3) as usize;
-    let byte_offset = (offset & 0x3) as usize;
-    let mut input = [0; 4];
-
-    input[..data.len()].copy_from_slice(data);
-    let value = u32::from_le_bytes(input);
-    let mask = (u32::MAX >> (32 - data.len() * 8)) << (byte_offset * 8);
-
-    regs[reg_offset] = (regs[reg_offset] & !mask) | ((value << (byte_offset * 8)) & mask);
-    regs[reg_offset]
-}
-
 fn read_reg_value(value: u32, offset: u32) -> u32 {
     let byte_offset = (offset & 0x3) as usize;
 
@@ -527,9 +514,10 @@ impl BusDevice for Tpm {
             self.data_buff[range].clone_from_slice(data);
             self.data_buff_len += data.len();
         } else {
-            // Ctrl Commands that take more than 4 bytes as input are not yet supported
-            // CTRL_RSP_ADDR usually gets 8 byte write request. Last 4 bytes are zeros.
-            if write_len > 4 && offset != CRB_CTRL_RSP_ADDR {
+            if offset == CRB_CTRL_RSP_ADDR && write_len <= 8 {
+                return None;
+            }
+            if write_len > 4 {
                 error!(
                     "Invalid tpm write: offset {:#X}, data length {}",
                     offset,
@@ -538,7 +526,6 @@ impl BusDevice for Tpm {
                 return None;
             }
 
-            let write_offset = offset;
             let reg_data_len = cmp::min(write_len, 4 - (offset as usize & 0x3));
             let mut input = [0; 4];
             input[..reg_data_len].copy_from_slice(&data[..reg_data_len]);
@@ -546,21 +533,13 @@ impl BusDevice for Tpm {
             offset &= !0x3;
 
             match offset {
-                CRB_CTRL_CMD_SIZE_REG => {
-                    update_reg(&mut self.regs, write_offset, &data[..reg_data_len]);
-                }
-                CRB_CTRL_CMD_LADDR => {
-                    update_reg(&mut self.regs, write_offset, &data[..reg_data_len]);
-                }
-                CRB_CTRL_CMD_HADDR => {
-                    update_reg(&mut self.regs, write_offset, &data[..reg_data_len]);
-                }
-                CRB_CTRL_RSP_SIZE => {
-                    update_reg(&mut self.regs, write_offset, &data[..reg_data_len]);
-                }
-                CRB_CTRL_RSP_ADDR => {
-                    update_reg(&mut self.regs, write_offset, &data[..reg_data_len]);
-                }
+                // Command and response buffer location and size are fixed at CRB_DATA_BUFFER.
+                CRB_CTRL_CMD_SIZE_REG
+                | CRB_CTRL_CMD_LADDR
+                | CRB_CTRL_CMD_HADDR
+                | CRB_CTRL_RSP_SIZE
+                | CRB_CTRL_RSP_ADDR
+                | CRB_CTRL_RSP_ADDR_HI => {}
                 CRB_CTRL_REQ => match v {
                     CRB_CTRL_REQ_CMD_READY => {
                         set_reg_field(
@@ -713,26 +692,6 @@ mod tests {
             0xAC,
             concat!("Test: ", stringify!(set_get_reg_field))
         );
-    }
-
-    #[test]
-    fn test_update_reg_partial_write() {
-        let mut regs: [u32; TPM_CRB_R_MAX] = [0; TPM_CRB_R_MAX];
-
-        update_reg(&mut regs, CRB_CTRL_CMD_SIZE_REG, &[0x78, 0x56, 0x34, 0x12]);
-        update_reg(&mut regs, CRB_CTRL_CMD_SIZE_REG + 1, &[0xaa]);
-
-        assert_eq!(regs[CRB_CTRL_CMD_SIZE_REG as usize], 0x1234_aa78);
-    }
-
-    #[test]
-    fn test_update_reg_preserves_untouched_byte_lanes() {
-        let mut regs: [u32; TPM_CRB_R_MAX] = [0; TPM_CRB_R_MAX];
-        regs[CRB_CTRL_CMD_LADDR as usize] = 0x1122_3344;
-
-        update_reg(&mut regs, CRB_CTRL_CMD_LADDR + 1, &[0xaa, 0xbb]);
-
-        assert_eq!(regs[CRB_CTRL_CMD_LADDR as usize], 0x11bb_aa44);
     }
 
     #[test]
