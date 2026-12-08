@@ -278,6 +278,9 @@ impl Ioapic {
                     // - Remote IRR (bit 14)
                     self.reg_entries[index] &= 0xffff_ffff_0000_5000;
                     self.reg_entries[index] |= u64::from(val) & 0xffff_afff;
+                    if trigger_mode(self.reg_entries[index]) == TriggerMode::Edge as u8 {
+                        set_remote_irr(&mut self.reg_entries[index], 0);
+                    }
                 }
                 // The entry must be updated through the interrupt source
                 // group.
