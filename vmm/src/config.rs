@@ -591,6 +591,9 @@ pub enum ValidationError {
     /// A memory size of 0 requires memory zones
     #[error("Memory zones are required when the memory size is 0")]
     MemoryZonesMissing,
+    /// Total configured memory size overflows u64
+    #[error("Memory size exceeds maximum supported value")]
+    MemorySizeOverflow,
     #[error("Invalid file descriptors")]
     Fd(#[from] UpdateFdsError),
 }
@@ -1463,26 +1466,38 @@ impl MemoryConfig {
         })
     }
 
+    fn checked_hotplugged_size(&self) -> Option<u64> {
+        self.zones
+            .iter()
+            .filter_map(|zone| zone.hotplugged_size)
+            .try_fold(self.hotplugged_size.unwrap_or(0), u64::checked_add)
+    }
+
+    fn checked_hotplug_size(&self) -> Option<u64> {
+        self.zones
+            .iter()
+            .filter_map(|zone| zone.hotplug_size)
+            .try_fold(self.hotplug_size.unwrap_or(0), u64::checked_add)
+    }
+
+    fn checked_total_size(&self) -> Option<u64> {
+        let base = self
+            .zones
+            .iter()
+            .try_fold(self.size, |acc, zone| acc.checked_add(zone.size))?;
+        base.checked_add(self.checked_hotplugged_size()?)
+    }
+
     pub fn total_size(&self) -> u64 {
-        self.size + self.zones.iter().map(|zone| zone.size).sum::<u64>() + self.hotplugged_size()
+        self.checked_total_size().unwrap_or(u64::MAX)
     }
 
     pub fn hotplugged_size(&self) -> u64 {
-        self.hotplugged_size.unwrap_or(0)
-            + self
-                .zones
-                .iter()
-                .filter_map(|zone| zone.hotplugged_size)
-                .sum::<u64>()
+        self.checked_hotplugged_size().unwrap_or(u64::MAX)
     }
 
     pub fn hotplug_size(&self) -> u64 {
-        self.hotplug_size.unwrap_or(0)
-            + self
-                .zones
-                .iter()
-                .filter_map(|zone| zone.hotplug_size)
-                .sum::<u64>()
+        self.checked_hotplug_size().unwrap_or(u64::MAX)
     }
 
     pub fn hugepages_enabled(&self) -> bool {
@@ -3687,6 +3702,12 @@ impl VmConfig {
                 PayloadConfigError::MissingBootitem,
             ))?
             .validate()?;
+
+        if self.memory.checked_total_size().is_none()
+            || self.memory.checked_hotplug_size().is_none()
+        {
+            return Err(ValidationError::MemorySizeOverflow);
+        }
 
         #[cfg(feature = "sev_snp")]
         {
@@ -8176,6 +8197,25 @@ id=\"{id}\",pci_segment={pci_segment},queue_sizes={queue_sizes}"
         assert_eq!(
             invalid_config.validate(),
             Err(ValidationError::MemoryZonesMissing)
+        );
+
+        let mut invalid_config = valid_config.clone();
+        invalid_config.memory.size = 0;
+        invalid_config.memory.zones = Box::new([
+            MemoryZoneConfig {
+                id: "z0".to_owned(),
+                size: u64::MAX / 2 + 1,
+                ..Default::default()
+            },
+            MemoryZoneConfig {
+                id: "z1".to_owned(),
+                size: u64::MAX / 2 + 1,
+                ..Default::default()
+            },
+        ]);
+        assert_eq!(
+            invalid_config.validate(),
+            Err(ValidationError::MemorySizeOverflow)
         );
 
         let mut still_valid_config = valid_config.clone();
