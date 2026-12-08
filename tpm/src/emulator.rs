@@ -314,10 +314,12 @@ impl Emulator {
         Ok(())
     }
 
-    /// Returns the value of the TPM Establishment bit as defined by the
-    /// TCG PC Client Platform TPM Profile (PTP) specification:
-    ///   * `true`  - a TPM2_Startup from Locality 3 or 4 has occurred
-    ///   * `false` - default state after a cold reset
+    /// Returns the swtpm established flag (`true` once established from
+    /// Locality 3 or 4, `false` after a cold reset).
+    ///
+    /// In the TCG PC Client Platform TPM Profile (PTP) specification,
+    /// `TPM_LOC_STATE_x.tpmEstablished` is active-low (the logical inverse
+    /// of this flag).
     ///
     /// The value is cached on first successful query.
     pub fn get_established_bit(&mut self) -> bool {

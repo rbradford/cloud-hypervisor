@@ -471,9 +471,9 @@ impl BusDevice for Tpm {
                 let mut val = self.regs[reg_offset as usize];
 
                 // Per the TCG PC Client Platform TPM Profile (PTP) spec, bit 0
-                // of TPM_LOC_STATE_x is `tpmEstablished`. Reflect the live value
-                // from the backend rather than the (zero-initialised) shadow.
-                if reg_offset == CRB_LOC_STATE && self.emulator.get_established_bit() {
+                // of TPM_LOC_STATE_x (`tpmEstablished`) is active-low: 1 after
+                // cold reset and 0 once established.
+                if reg_offset == CRB_LOC_STATE && !self.emulator.get_established_bit() {
                     val |= 0x1;
                 }
                 val = read_reg_value(val, offset);
