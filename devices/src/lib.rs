@@ -34,7 +34,12 @@ pub mod tegra241_cmdqv;
 #[cfg(not(target_arch = "riscv64"))]
 pub mod tpm;
 
+use std::io;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use bitflags::bitflags;
+use vmm_sys_util::eventfd::EventFd;
 
 pub use self::acpi::{AcpiGedDevice, AcpiPmTimerDevice, AcpiShutdownDevice};
 #[cfg(not(target_arch = "riscv64"))]
@@ -42,6 +47,26 @@ pub use self::acpi::{VMGENID_SIZE, VmGenIdDevice, VmGenIdError};
 #[cfg(feature = "ivshmem")]
 pub use self::ivshmem::IvshmemDevice;
 pub use self::pvpanic::{PVPANIC_DEVICE_MMIO_SIZE, PvPanicDevice};
+
+/// Lets a vCPU wait for the VMM after releasing the device and bus locks.
+#[derive(Clone, Default)]
+pub struct GuestLifecycleSignal(Arc<AtomicBool>);
+
+impl GuestLifecycleSignal {
+    pub fn raise(&self, event: &EventFd) -> io::Result<()> {
+        event.write(1)?;
+        self.0.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+
+    pub fn pending(&self) -> bool {
+        self.0.load(Ordering::SeqCst)
+    }
+
+    pub fn clear(&self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
 
 bitflags! {
     pub struct AcpiNotificationFlags: u8 {

@@ -3,10 +3,9 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::io;
 use std::sync::{Arc, Barrier};
 use std::time::{Duration, Instant};
-use std::{io, thread};
 
 use acpi_tables::{Aml, AmlSink, aml};
 use log::{debug, error, info};
@@ -25,7 +24,7 @@ use vm_memory::volatile_memory::Error as VolatileMemoryError;
 use vm_migration::{Migratable, MigratableError, Pausable, Snapshot, Snapshottable, Transportable};
 use vmm_sys_util::eventfd::EventFd;
 
-use super::AcpiNotificationFlags;
+use super::{AcpiNotificationFlags, GuestLifecycleSignal};
 
 pub const GED_DEVICE_ACPI_SIZE: usize = 0x1;
 pub const ACPI_GED_SNAPSHOT_ID: &str = "__acpi_ged";
@@ -44,7 +43,7 @@ const VMGENID_GED_BIT: usize = AcpiNotificationFlags::VMGENID_CHANGED.bits() as 
 pub struct AcpiShutdownDevice {
     guest_exit_evt: EventFd,
     reset_evt: EventFd,
-    vcpus_kill_signalled: Arc<AtomicBool>,
+    lifecycle: GuestLifecycleSignal,
 }
 
 impl AcpiShutdownDevice {
@@ -52,12 +51,12 @@ impl AcpiShutdownDevice {
     pub fn new(
         guest_exit_evt: EventFd,
         reset_evt: EventFd,
-        vcpus_kill_signalled: Arc<AtomicBool>,
+        lifecycle: GuestLifecycleSignal,
     ) -> AcpiShutdownDevice {
         AcpiShutdownDevice {
             guest_exit_evt,
             reset_evt,
-            vcpus_kill_signalled,
+            lifecycle,
         }
     }
 }
@@ -84,15 +83,8 @@ impl BusDevice for AcpiShutdownDevice {
         }
         if data[0] == 1 {
             info!("ACPI Reboot signalled");
-            if let Err(e) = self.reset_evt.write(1) {
+            if let Err(e) = self.lifecycle.raise(&self.reset_evt) {
                 error!("Error triggering ACPI reset event: {e}");
-            }
-            // Spin until we are sure the reset_evt has been handled and that when
-            // we return from the KVM_RUN we will exit rather than re-enter the guest.
-            while !self.vcpus_kill_signalled.load(Ordering::SeqCst) {
-                // This is more effective than thread::yield_now() at
-                // avoiding a priority inversion with the VMM thread
-                thread::sleep(Duration::from_millis(1));
             }
         }
         // The ACPI DSDT table specifies the S5 sleep state (shutdown) as value 5
@@ -103,15 +95,8 @@ impl BusDevice for AcpiShutdownDevice {
         let slp_en = (data[0] & (1 << SLEEP_STATUS_EN_BIT)) != 0;
         if slp_en && slp_typ == S5_SLEEP_VALUE {
             info!("ACPI Shutdown signalled");
-            if let Err(e) = self.guest_exit_evt.write(1) {
+            if let Err(e) = self.lifecycle.raise(&self.guest_exit_evt) {
                 error!("Error triggering ACPI shutdown event: {e}");
-            }
-            // Spin until we are sure the reset_evt has been handled and that when
-            // we return from the KVM_RUN we will exit rather than re-enter the guest.
-            while !self.vcpus_kill_signalled.load(Ordering::SeqCst) {
-                // This is more effective than thread::yield_now() at
-                // avoiding a priority inversion with the VMM thread
-                thread::sleep(Duration::from_millis(1));
             }
         }
         None

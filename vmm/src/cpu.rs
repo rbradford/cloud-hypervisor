@@ -788,6 +788,7 @@ pub struct CpuManager {
     vm: Arc<dyn hypervisor::Vm>,
     vcpus_kill_signalled: Arc<AtomicBool>,
     vcpus_pause_signalled: Arc<AtomicBool>,
+    guest_lifecycle_signal: devices::GuestLifecycleSignal,
     exit_evt: EventFd,
     guest_exit_evt: EventFd,
     #[cfg_attr(target_arch = "aarch64", allow(dead_code))]
@@ -1077,6 +1078,7 @@ impl CpuManager {
             vm,
             vcpus_kill_signalled: Arc::new(AtomicBool::new(false)),
             vcpus_pause_signalled: Arc::new(AtomicBool::new(false)),
+            guest_lifecycle_signal: devices::GuestLifecycleSignal::default(),
             vcpu_states,
             exit_evt,
             guest_exit_evt,
@@ -1315,6 +1317,7 @@ impl CpuManager {
         let panic_exit_evt = self.exit_evt.try_clone().map_err(Error::EventFdClone)?;
         let vcpus_kill_signalled = Arc::clone(&self.vcpus_kill_signalled);
         let vcpus_pause_signalled = Arc::clone(&self.vcpus_pause_signalled);
+        let guest_lifecycle = self.guest_lifecycle_signal.clone();
 
         let mut vcpu_states = self.vcpu_states.lock().unwrap();
         let state = &mut vcpu_states[usize::try_from(vcpu_id).unwrap()];
@@ -1442,6 +1445,16 @@ impl CpuManager {
 
                     panic::catch_unwind(move || {
                         loop {
+                            // A guest exit may have been requested by an emulated
+                            // device. Wait only here, after its locks were released.
+                            while guest_lifecycle.pending()
+                                && !vcpus_kill_signalled.load(Ordering::SeqCst)
+                                && !vcpu_kill.load(Ordering::SeqCst)
+                                && !vcpus_pause_signalled.load(Ordering::SeqCst)
+                            {
+                                thread::sleep(time::Duration::from_millis(1));
+                            }
+
                             // If we are being told to pause, we park the thread
                             // until the pause boolean is toggled.
                             // The resume operation is responsible for toggling
@@ -1492,6 +1505,12 @@ impl CpuManager {
                                     thread::park();
                                 }
                                 vcpu_ack.update(|s| s.paused = false);
+                                if guest_lifecycle.pending()
+                                    && !vcpus_kill_signalled.load(Ordering::SeqCst)
+                                    && !vcpu_kill.load(Ordering::SeqCst)
+                                {
+                                    continue;
+                                }
                             }
 
                             // We've been told to terminate
@@ -1540,15 +1559,15 @@ impl CpuManager {
                                     }
                                     VmExit::Ignore => {}
                                     VmExit::Hyperv => {}
-                                    VmExit::Reset => {
-                                        info!("VmExit::Reset");
-                                        reset_evt.write(1).unwrap();
-                                        break;
-                                    }
-                                    VmExit::Shutdown => {
-                                        info!("VmExit::Shutdown");
-                                        guest_exit_evt.write(1).unwrap();
-                                        break;
+                                    reason @ (VmExit::Reset | VmExit::Shutdown) => {
+                                        let event = if matches!(reason, VmExit::Reset) {
+                                            info!("VmExit::Reset");
+                                            &reset_evt
+                                        } else {
+                                            info!("VmExit::Shutdown");
+                                            &guest_exit_evt
+                                        };
+                                        guest_lifecycle.raise(event).unwrap();
                                     }
                                 },
 
@@ -2465,8 +2484,8 @@ impl CpuManager {
         self.interrupt_controller = Some(interrupt_controller);
     }
 
-    pub(crate) fn vcpus_kill_signalled(&self) -> &Arc<AtomicBool> {
-        &self.vcpus_kill_signalled
+    pub(crate) fn guest_lifecycle_signal(&self) -> devices::GuestLifecycleSignal {
+        self.guest_lifecycle_signal.clone()
     }
 
     #[cfg(all(feature = "igvm", feature = "mshv"))]

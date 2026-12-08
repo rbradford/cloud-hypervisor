@@ -4,27 +4,26 @@
 //
 // SPDX-License-Identifier: Apache-2.0 AND BSD-3-Clause
 
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Barrier};
-use std::thread;
-use std::time::Duration;
 
 use log::{error, info};
 use vm_device::BusDevice;
 use vmm_sys_util::eventfd::EventFd;
 
+use crate::GuestLifecycleSignal;
+
 /// A i8042 PS/2 controller that emulates just enough to shutdown the machine.
 pub struct I8042Device {
     reset_evt: EventFd,
-    vcpus_kill_signalled: Arc<AtomicBool>,
+    lifecycle: GuestLifecycleSignal,
 }
 
 impl I8042Device {
     /// Constructs a i8042 device that will signal the given event when the guest requests it.
-    pub fn new(reset_evt: EventFd, vcpus_kill_signalled: Arc<AtomicBool>) -> I8042Device {
+    pub fn new(reset_evt: EventFd, lifecycle: GuestLifecycleSignal) -> I8042Device {
         I8042Device {
             reset_evt,
-            vcpus_kill_signalled,
+            lifecycle,
         }
     }
 }
@@ -46,15 +45,8 @@ impl BusDevice for I8042Device {
     fn write(&mut self, _base: u64, offset: u64, data: &[u8]) -> Option<Arc<Barrier>> {
         if data.len() == 1 && data[0] == 0xfe && offset == 3 {
             info!("i8042 reset signalled");
-            if let Err(e) = self.reset_evt.write(1) {
+            if let Err(e) = self.lifecycle.raise(&self.reset_evt) {
                 error!("Error triggering i8042 reset event: {e}");
-            }
-            // Spin until we are sure the reset_evt has been handled and that when
-            // we return from the KVM_RUN we will exit rather than re-enter the guest.
-            while !self.vcpus_kill_signalled.load(Ordering::SeqCst) {
-                // This is more effective than thread::yield_now() at
-                // avoiding a priority inversion with the VMM thread
-                thread::sleep(Duration::from_millis(1));
             }
         }
 

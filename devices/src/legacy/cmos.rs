@@ -5,18 +5,17 @@
 // SPDX-License-Identifier: Apache-2.0 AND BSD-3-Clause
 
 use std::cmp::min;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Barrier};
-use std::thread;
-use std::time::Duration;
 
 use jiff::Timestamp;
 use jiff::tz::Offset;
-use log::{debug, info};
+use log::{debug, error, info};
 use serde::{Deserialize, Serialize};
 use vm_device::BusDevice;
 use vm_migration::{Migratable, MigratableError, Pausable, Snapshot, Snapshottable, Transportable};
 use vmm_sys_util::eventfd::EventFd;
+
+use crate::GuestLifecycleSignal;
 
 const INDEX_MASK: u8 = 0x7f;
 const INDEX_OFFSET: u64 = 0x0;
@@ -39,7 +38,7 @@ pub struct Cmos {
     index: u8,
     data: [u8; DATA_LEN],
     reset_evt: EventFd,
-    vcpus_kill_signalled: Arc<AtomicBool>,
+    lifecycle: GuestLifecycleSignal,
 }
 
 impl Cmos {
@@ -50,7 +49,7 @@ impl Cmos {
         mem_below_4g: u64,
         mem_above_4g: u64,
         reset_evt: EventFd,
-        vcpus_kill_signalled: Arc<AtomicBool>,
+        lifecycle: GuestLifecycleSignal,
         state: Option<CmosState>,
     ) -> Cmos {
         let mut data = [0u8; DATA_LEN];
@@ -82,7 +81,7 @@ impl Cmos {
             index,
             data,
             reset_evt,
-            vcpus_kill_signalled,
+            lifecycle,
         }
     }
 }
@@ -116,13 +115,8 @@ impl BusDevice for Cmos {
             DATA_OFFSET => {
                 if self.index == 0x8f && data[0] == 0 {
                     info!("CMOS reset");
-                    self.reset_evt.write(1).unwrap();
-                    // Spin until we are sure the reset_evt has been handled and that when
-                    // we return from the KVM_RUN we will exit rather than re-enter the guest.
-                    while !self.vcpus_kill_signalled.load(Ordering::SeqCst) {
-                        // This is more effective than thread::yield_now() at
-                        // avoiding a priority inversion with the VMM thread
-                        thread::sleep(Duration::from_millis(1));
+                    if let Err(e) = self.lifecycle.raise(&self.reset_evt) {
+                        error!("Failed to signal CMOS reset: {e}");
                     }
                 } else {
                     let reg = (self.index & INDEX_MASK) as usize;
@@ -191,14 +185,14 @@ mod tests {
 
     #[test]
     fn restore_preserves_selected_register_and_data() {
-        let kill = Arc::new(AtomicBool::new(false));
+        let stop = GuestLifecycleSignal::default();
         let reset = EventFd::new(libc::EFD_NONBLOCK).unwrap();
-        let mut cmos = Cmos::new(0, 0, reset.try_clone().unwrap(), Arc::clone(&kill), None);
+        let mut cmos = Cmos::new(0, 0, reset.try_clone().unwrap(), stop.clone(), None);
         cmos.write(0, INDEX_OFFSET, &[0x41]);
         cmos.write(0, DATA_OFFSET, &[0xab]);
 
         let state = cmos.snapshot().unwrap().to_state().unwrap();
-        let mut restored = Cmos::new(0, 0, reset, kill, Some(state));
+        let mut restored = Cmos::new(0, 0, reset, stop, Some(state));
         let mut data = [0];
         restored.read(0, DATA_OFFSET, &mut data);
         assert_eq!(data, [0xab]);
