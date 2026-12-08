@@ -15,8 +15,8 @@ use virtio_bindings::virtio_net::{
     VIRTIO_NET_CTRL_RX_ALLMULTI, VIRTIO_NET_CTRL_RX_ALLUNI, VIRTIO_NET_CTRL_RX_NOBCAST,
     VIRTIO_NET_CTRL_RX_NOMULTI, VIRTIO_NET_CTRL_RX_NOUNI, VIRTIO_NET_CTRL_RX_PROMISC,
     VIRTIO_NET_CTRL_VLAN, VIRTIO_NET_CTRL_VLAN_ADD, VIRTIO_NET_CTRL_VLAN_DEL, VIRTIO_NET_ERR,
-    VIRTIO_NET_F_GUEST_CSUM, VIRTIO_NET_F_GUEST_ECN, VIRTIO_NET_F_GUEST_TSO4,
-    VIRTIO_NET_F_GUEST_TSO6, VIRTIO_NET_F_GUEST_UFO, VIRTIO_NET_OK,
+    VIRTIO_NET_F_CTRL_GUEST_OFFLOADS, VIRTIO_NET_F_GUEST_CSUM, VIRTIO_NET_F_GUEST_ECN,
+    VIRTIO_NET_F_GUEST_TSO4, VIRTIO_NET_F_GUEST_TSO6, VIRTIO_NET_F_GUEST_UFO, VIRTIO_NET_OK,
 };
 use virtio_queue::{Queue, QueueT};
 use vm_memory::{Bytes, GuestMemoryBackend, GuestMemoryError};
@@ -194,7 +194,13 @@ impl CtrlQueue {
                     let acked_guest_offloads = guest_offloads & self.acked_features;
                     let unacked_guest_offloads = guest_offloads & !self.acked_features;
                     let non_offload_bits = features & !GUEST_OFFLOAD_FEATURES;
-                    let ok = if u32::from(ctrl_hdr.cmd) != VIRTIO_NET_CTRL_GUEST_OFFLOADS_SET {
+                    let ok = if (self.acked_features & (1 << VIRTIO_NET_F_CTRL_GUEST_OFFLOADS)) == 0
+                    {
+                        debug!(
+                            "Rejecting guest offloads set: VIRTIO_NET_F_CTRL_GUEST_OFFLOADS not negotiated"
+                        );
+                        false
+                    } else if u32::from(ctrl_hdr.cmd) != VIRTIO_NET_CTRL_GUEST_OFFLOADS_SET {
                         // Only GUEST_OFFLOADS_SET carries a guest-offload feature bitmask.
                         warn!("Unsupported command: {}", ctrl_hdr.cmd);
                         false
@@ -578,18 +584,21 @@ mod tests {
 
     #[test]
     fn test_process_guest_offloads_feature_validation() {
+        let ctrl_offloads = 1 << VIRTIO_NET_F_CTRL_GUEST_OFFLOADS;
         let guest_csum = 1 << VIRTIO_NET_F_GUEST_CSUM;
         let guest_tso4 = 1 << VIRTIO_NET_F_GUEST_TSO4;
         let mac = 1 << VIRTIO_NET_F_MAC;
-        let acked_features = guest_csum | mac;
+        let acked_features = ctrl_offloads | guest_csum | mac;
         let write = u16::try_from(VRING_DESC_F_WRITE).unwrap();
 
-        for (features, expected_status) in [
-            (mac, VIRTIO_NET_ERR),                     // Non-offload bit.
-            (guest_tso4, VIRTIO_NET_ERR),              // Unacknowledged offload.
-            (guest_csum, VIRTIO_NET_OK),               // Acknowledged offload.
-            (guest_csum | mac, VIRTIO_NET_ERR),        // Offload and non-offload bits.
-            (guest_csum | guest_tso4, VIRTIO_NET_ERR), // Acknowledged and unacknowledged offloads.
+        for (acked, features, expected_status) in [
+            (guest_csum, 0, VIRTIO_NET_ERR),
+            (guest_csum, guest_csum, VIRTIO_NET_ERR),
+            (acked_features, mac, VIRTIO_NET_ERR),
+            (acked_features, guest_tso4, VIRTIO_NET_ERR),
+            (acked_features, guest_csum, VIRTIO_NET_OK),
+            (acked_features, guest_csum | mac, VIRTIO_NET_ERR),
+            (acked_features, guest_csum | guest_tso4, VIRTIO_NET_ERR),
         ] {
             let (result, status) = run_ctrl_chain(
                 ControlHeader {
@@ -597,7 +606,7 @@ mod tests {
                     cmd: VIRTIO_NET_CTRL_GUEST_OFFLOADS_SET as u8,
                 },
                 features,
-                acked_features,
+                acked,
                 size_of::<u64>() as u32,
                 0,
                 1,
