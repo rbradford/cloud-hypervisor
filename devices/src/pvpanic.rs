@@ -8,7 +8,7 @@ use std::result;
 use std::sync::{Arc, Barrier};
 
 use event_monitor::event;
-use log::{debug, info};
+use log::{debug, info, warn};
 use pci::{
     BarReprogrammingParams, PCI_CONFIGURATION_ID, PciBarConfiguration, PciBarPrefetchable,
     PciBarRegionType, PciBdf, PciClassCode, PciConfiguration, PciDevice, PciDeviceError,
@@ -54,6 +54,8 @@ pub struct PvPanicDevice {
     id: String,
     bdf: PciBdf,
     events: u8,
+    reported_events: u8,
+    logged_unknown: bool,
 
     // PCI configuration registers.
     configuration: PciConfiguration,
@@ -98,6 +100,8 @@ impl PvPanicDevice {
             id,
             bdf,
             events,
+            reported_events: 0,
+            logged_unknown: false,
             configuration,
         };
 
@@ -204,9 +208,18 @@ impl PciDevice for PvPanicDevice {
             debug!("Invalid sized write of pvpanic register: {}", data.len());
             return None;
         }
-        let event = self.event_to_string(data[0]);
-        info!("pvpanic got guest event {event}");
-        event!("guest", "panic", "event", &event);
+        let val = data[0];
+        if (val & !self.events) != 0 && !self.logged_unknown {
+            warn!("pvpanic got unknown guest event {val:#x}");
+            self.logged_unknown = true;
+        }
+        let new_events = (val & self.events) & !self.reported_events;
+        if new_events != 0 {
+            self.reported_events |= new_events;
+            let event = self.event_to_string(new_events);
+            info!("pvpanic got guest event {event}");
+            event!("guest", "panic", "event", &event);
+        }
         None
     }
 
@@ -263,5 +276,30 @@ mod tests {
         );
         assert_eq!(dev.event_to_string(0), "unknown_event");
         assert_eq!(dev.event_to_string(0x4), "unknown_event");
+    }
+
+    #[test]
+    fn test_write_bar_deduplicates_events() {
+        let mut dev = PvPanicDevice::new("pvpanic".to_string(), PciBdf::from(0), None).unwrap();
+
+        dev.write_bar(0, 0, &[0]);
+        assert_eq!(dev.reported_events, 0);
+        assert!(!dev.logged_unknown);
+
+        dev.write_bar(0, 0, &[0x80]);
+        assert_eq!(dev.reported_events, 0);
+        assert!(dev.logged_unknown);
+
+        dev.write_bar(0, 0, &[PVPANIC_CRASH_LOADED]);
+        assert_eq!(dev.reported_events, PVPANIC_CRASH_LOADED);
+
+        dev.write_bar(0, 0, &[PVPANIC_PANICKED]);
+        assert_eq!(dev.reported_events, PVPANIC_CRASH_LOADED | PVPANIC_PANICKED);
+
+        // Alternating writes leave no unreported event bits.
+        for val in [PVPANIC_PANICKED, PVPANIC_CRASH_LOADED, PVPANIC_PANICKED] {
+            assert_eq!((val & dev.events) & !dev.reported_events, 0);
+            dev.write_bar(0, 0, &[val]);
+        }
     }
 }
