@@ -118,6 +118,33 @@ const SVM_EVTINJ_VALID: u64 = 1 << 31;
 #[cfg(feature = "sev_snp")]
 const GHCB_EVENTINJ_GP0: u64 =
     SVM_EVTINJ_VALID | SVM_EVTINJ_VALID_ERR | SVM_EVTINJ_TYPE_EXEPT | (Exception::GP as u64);
+#[cfg(feature = "sev_snp")]
+const SNP_GUEST_VMM_ERR_GENERIC: u64 = (u32::MAX as u64) << 32;
+
+#[cfg(feature = "sev_snp")]
+fn validate_snp_guest_request_gpas(req_gpa: u64, rsp_gpa: u64, data: Option<(u64, u64)>) -> bool {
+    let page_size = HV_PAGE_SIZE as u64;
+    if !req_gpa.is_multiple_of(page_size)
+        || !rsp_gpa.is_multiple_of(page_size)
+        || req_gpa == rsp_gpa
+    {
+        return false;
+    }
+    if let Some((data_gpa, data_npages)) = data
+        && data_npages > 0
+    {
+        if !data_gpa.is_multiple_of(page_size) {
+            return false;
+        }
+        let Some(data_bytes) = data_npages.checked_mul(page_size) else {
+            return false;
+        };
+        if data_gpa.checked_add(data_bytes).is_none() {
+            return false;
+        }
+    }
+    true
+}
 
 #[cfg(feature = "sev_snp")]
 fn ghcb_msr_allowed(msr_index: u32, is_write: bool) -> bool {
@@ -1366,41 +1393,71 @@ impl cpu::Vcpu for MshvVcpu {
                                 }
                                 SVM_EXITCODE_SNP_GUEST_REQUEST
                                 | SVM_EXITCODE_SNP_EXTENDED_GUEST_REQUEST => {
-                                    if exit_code == SVM_EXITCODE_SNP_EXTENDED_GUEST_REQUEST {
-                                        info!("Fetching extended guest request is not supported");
-                                        // We don't support extended guest request, so we just write empty data.
-                                        // This matches the behavior of KVM in Linux 6.11.
-
-                                        // Read RBX from the GHCB.
-                                        // SAFETY: Accessing data from a mapped address
-                                        let data_gpa = unsafe { (*ghcb).rax };
-                                        // SAFETY: Accessing data from a mapped address
-                                        let data_npages = unsafe { (*ghcb).rbx };
-
-                                        if data_npages > 0 {
-                                            // The certificates are terminated by 24 zero bytes.
-                                            // TODO: Need to check if data_gpa is the address of the shared buffer in the GHCB page
-                                            // in that case we should clear the shared buffer(24 bytes)
-                                            self.gpa_write(data_gpa, &[0; 24])?;
-                                        }
-                                    }
-
                                     let req_gpa =
                                         info.__bindgen_anon_2.__bindgen_anon_1.sw_exit_info1;
                                     let rsp_gpa =
                                         info.__bindgen_anon_2.__bindgen_anon_1.sw_exit_info2;
+                                    let ext_data =
+                                        if exit_code == SVM_EXITCODE_SNP_EXTENDED_GUEST_REQUEST {
+                                            // SAFETY: Accessing data from a mapped address
+                                            let data_gpa = unsafe {
+                                                ptr::read_volatile(ptr::addr_of!((*ghcb).rax))
+                                            };
+                                            // SAFETY: Accessing data from a mapped address
+                                            let data_npages = unsafe {
+                                                ptr::read_volatile(ptr::addr_of!((*ghcb).rbx))
+                                            };
+                                            Some((data_gpa, data_npages))
+                                        } else {
+                                            None
+                                        };
 
-                                    let mshv_psp_req =
-                                        mshv_issue_psp_guest_request { req_gpa, rsp_gpa };
-                                    self.vm_fd
-                                        .psp_issue_guest_request(&mshv_psp_req)
-                                        .map_err(|e| cpu::HypervisorCpuError::RunVcpu(e.into()))?;
+                                    if validate_snp_guest_request_gpas(req_gpa, rsp_gpa, ext_data) {
+                                        let mut vmm_err = 0u64;
+                                        if let Some((data_gpa, data_npages)) = ext_data {
+                                            info!(
+                                                "Fetching extended guest request is not supported"
+                                            );
+                                            // Write 24 zero bytes to terminate an empty
+                                            // certificate list, matching Linux KVM.
+                                            if data_npages > 0
+                                                && let Err(e) = self.gpa_write(data_gpa, &[0; 24])
+                                            {
+                                                warn!(
+                                                    "SNP extended guest request failed to clear certificate buffer at {data_gpa:#x}: {e}"
+                                                );
+                                                vmm_err = SNP_GUEST_VMM_ERR_GENERIC;
+                                            }
+                                        }
 
-                                    debug!(
-                                        "SNP guest request: req_gpa {req_gpa:0x} rsp_gpa {rsp_gpa:0x}"
-                                    );
+                                        if vmm_err == 0 {
+                                            let mshv_psp_req =
+                                                mshv_issue_psp_guest_request { req_gpa, rsp_gpa };
+                                            if let Err(e) =
+                                                self.vm_fd.psp_issue_guest_request(&mshv_psp_req)
+                                            {
+                                                warn!(
+                                                    "SNP guest request failed (req_gpa={req_gpa:#x}, rsp_gpa={rsp_gpa:#x}): {e}"
+                                                );
+                                                vmm_err = SNP_GUEST_VMM_ERR_GENERIC;
+                                            } else {
+                                                debug!(
+                                                    "SNP guest request: req_gpa {req_gpa:0x} rsp_gpa {rsp_gpa:0x}"
+                                                );
+                                            }
+                                        }
 
-                                    set_svm_field_u64_ptr!(ghcb, exit_info2, 0);
+                                        set_svm_field_u64_ptr!(ghcb, exit_info2, vmm_err);
+                                        self.clear_swexit_info1()?;
+                                    } else {
+                                        warn!(
+                                            "SNP guest request invalid GPAs: req_gpa={req_gpa:#x}, rsp_gpa={rsp_gpa:#x}, ext_data={ext_data:?}"
+                                        );
+                                        self.ghcb_set_error(
+                                            GHCB_HV_RESP_MALFORMED_INPUT,
+                                            GHCB_ERR_INVALID_INPUT,
+                                        );
+                                    }
                                 }
                                 SVM_EXITCODE_SNP_AP_CREATION => {
                                     let vmsa_gpa =
@@ -1996,15 +2053,20 @@ impl MshvVcpu {
 
     #[cfg(feature = "sev_snp")]
     fn gpa_write(&self, gpa: u64, data: &[u8]) -> cpu::Result<()> {
-        for (gpa, chunk) in (gpa..)
-            .step_by(HV_READ_WRITE_GPA_MAX_SIZE as usize)
-            .zip(data.chunks(HV_READ_WRITE_GPA_MAX_SIZE as usize))
-        {
+        gpa.checked_add(data.len() as u64).ok_or_else(|| {
+            cpu::HypervisorCpuError::GpaWrite(anyhow!(
+                "GPA write range overflow: gpa={gpa:#x}, len={}",
+                data.len()
+            ))
+        })?;
+
+        for (index, chunk) in data.chunks(HV_READ_WRITE_GPA_MAX_SIZE as usize).enumerate() {
+            let chunk_gpa = gpa + (index * HV_READ_WRITE_GPA_MAX_SIZE as usize) as u64;
             let mut data = [0; HV_READ_WRITE_GPA_MAX_SIZE as usize];
             data[..chunk.len()].copy_from_slice(chunk);
 
             let mut rw_gpa_arg = mshv_bindings::mshv_read_write_gpa {
-                base_gpa: gpa,
+                base_gpa: chunk_gpa,
                 byte_count: chunk.len() as u32,
                 data,
                 ..Default::default()
@@ -3002,5 +3064,39 @@ mod tests {
         }
 
         assert_eq!(GHCB_EVENTINJ_GP0, 0x8000_0b0d);
+    }
+
+    #[test]
+    fn snp_guest_request_gpa_validation() {
+        assert!(validate_snp_guest_request_gpas(0x1000, 0x2000, None));
+        assert!(validate_snp_guest_request_gpas(
+            0x1000,
+            0x2000,
+            Some((0x3000, 2))
+        ));
+        assert!(validate_snp_guest_request_gpas(
+            0x1000,
+            0x2000,
+            Some((0x123, 0))
+        ));
+
+        assert!(!validate_snp_guest_request_gpas(0x1001, 0x2000, None));
+        assert!(!validate_snp_guest_request_gpas(0x1000, 0x2001, None));
+        assert!(!validate_snp_guest_request_gpas(0x1000, 0x1000, None));
+        assert!(!validate_snp_guest_request_gpas(
+            0x1000,
+            0x2000,
+            Some((0x3001, 1))
+        ));
+        assert!(!validate_snp_guest_request_gpas(
+            0x1000,
+            0x2000,
+            Some((u64::MAX - 0xfff, 2))
+        ));
+        assert!(!validate_snp_guest_request_gpas(
+            0x1000,
+            0x2000,
+            Some((0x3000, u64::MAX))
+        ));
     }
 }
