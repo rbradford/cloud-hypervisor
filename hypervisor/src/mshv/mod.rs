@@ -101,7 +101,54 @@ const SVM_EXITCODE_MSR: u32 = 0x7c;
 #[cfg(feature = "sev_snp")]
 const GHCB_HV_RESP_MALFORMED_INPUT: u64 = 2;
 #[cfg(feature = "sev_snp")]
+const GHCB_ERR_INVALID_SCRATCH_AREA: u64 = 3;
+#[cfg(feature = "sev_snp")]
 const GHCB_ERR_INVALID_INPUT: u64 = 5;
+
+#[cfg(feature = "sev_snp")]
+const GHCB_SHARED_START: usize = std::mem::offset_of!(svm_ghcb_base, shared);
+#[cfg(feature = "sev_snp")]
+const GHCB_SHARED_END: usize = size_of::<svm_ghcb_base>();
+#[cfg(feature = "sev_snp")]
+const GHCB_SHARED_SIZE: usize = GHCB_SHARED_END - GHCB_SHARED_START;
+
+#[cfg(feature = "sev_snp")]
+fn decode_ghcb_ioio_len(port_info: hv_sev_vmgexit_port_info) -> Option<usize> {
+    // SAFETY: Accessing union bitfields from bindgen generated bindings.
+    let (sz8, sz16, sz32) = unsafe {
+        let bits = port_info.__bindgen_anon_1;
+        (
+            bits.operand_size_8bit() != 0,
+            bits.operand_size_16bit() != 0,
+            bits.operand_size_32bit() != 0,
+        )
+    };
+    match (sz8, sz16, sz32) {
+        (true, false, false) => Some(1),
+        (false, true, false) => Some(2),
+        (false, false, true) => Some(4),
+        _ => None,
+    }
+}
+
+#[cfg(feature = "sev_snp")]
+fn ghcb_scratch_range(
+    ghcb_msr: u64,
+    scratch_gpa: u64,
+    count: u64,
+    elem_len: usize,
+) -> Option<(usize, usize)> {
+    let total_bytes = count.checked_mul(elem_len as u64)?;
+    let ghcb_gpa = ghcb_msr & !((HV_PAGE_SIZE as u64) - 1);
+    let shared_start = ghcb_gpa.checked_add(GHCB_SHARED_START as u64)?;
+    let shared_end = ghcb_gpa.checked_add(GHCB_SHARED_END as u64)?;
+    let scratch_end = scratch_gpa.checked_add(total_bytes)?;
+    if scratch_gpa < shared_start || scratch_end > shared_end {
+        return None;
+    }
+    let offset = (scratch_gpa - ghcb_gpa) as usize;
+    Some((offset, total_bytes as usize))
+}
 
 #[cfg(target_arch = "x86_64")]
 impl From<MshvClockData> for ClockData {
@@ -1081,45 +1128,151 @@ impl cpu::Vcpu for MshvVcpu {
                                         as_uint32: exit_info1,
                                     };
 
-                                    let port =
-                                        // SAFETY: Accessing a union element from bindgen generated bindings.
-                                        unsafe { port_info.__bindgen_anon_1.intercepted_port() };
-                                    let mut len = 4;
-                                    // SAFETY: Accessing a union element from bindgen generated bindings.
-                                    unsafe {
-                                        if port_info.__bindgen_anon_1.operand_size_16bit() == 1 {
-                                            len = 2;
-                                        } else if port_info.__bindgen_anon_1.operand_size_8bit()
-                                            == 1
-                                        {
-                                            len = 1;
-                                        }
-                                    }
-                                    let is_write =
-                                        // SAFETY: Accessing a union element from bindgen generated bindings.
-                                        unsafe { port_info.__bindgen_anon_1.access_type() == 0 };
-                                    // SAFETY: Accessing the field from a mapped address
-                                    let mut data = unsafe { (*ghcb).rax.to_le_bytes() };
+                                    let Some(len) = decode_ghcb_ioio_len(port_info) else {
+                                        warn!(
+                                            "GHCB IOIO invalid operand size: exit_info1={exit_info1:#x}"
+                                        );
+                                        self.ghcb_set_error(
+                                            GHCB_HV_RESP_MALFORMED_INPUT,
+                                            GHCB_ERR_INVALID_INPUT,
+                                        );
+                                        return Ok(cpu::VmExit::Ignore);
+                                    };
 
-                                    if is_write {
-                                        if let Some(vm_ops) = &self.vm_ops {
-                                            vm_ops.pio_write(port.into(), &data[..len]).map_err(
-                                                |e| cpu::HypervisorCpuError::RunVcpu(e.into()),
-                                            )?;
+                                    // SAFETY: Accessing union bitfields from bindgen generated bindings.
+                                    let (port, is_write, is_string, is_rep) = unsafe {
+                                        let bits = port_info.__bindgen_anon_1;
+                                        (
+                                            bits.intercepted_port(),
+                                            bits.access_type() == 0,
+                                            bits.string_based_port_access() != 0,
+                                            bits.repeated_port_access() != 0,
+                                        )
+                                    };
+
+                                    if is_string {
+                                        let count = if is_rep {
+                                            info.__bindgen_anon_2.__bindgen_anon_1.sw_exit_info2
+                                        } else {
+                                            1
+                                        };
+                                        if count == 0 {
+                                            self.clear_swexit_info1()?;
+                                        } else {
+                                            // SAFETY: Reading guest-written scratch GPA from the mapped GHCB page.
+                                            let scratch_gpa = unsafe {
+                                                ptr::read_volatile(ptr::addr_of!((*ghcb).scratch))
+                                            };
+                                            let Some((scratch_offset, total_bytes)) =
+                                                ghcb_scratch_range(
+                                                    info.ghcb_msr,
+                                                    scratch_gpa,
+                                                    count,
+                                                    len,
+                                                )
+                                            else {
+                                                warn!(
+                                                    "GHCB IOIO invalid scratch buffer: scratch={scratch_gpa:#x}, count={count}, len={len}"
+                                                );
+                                                self.ghcb_set_error(
+                                                    GHCB_HV_RESP_MALFORMED_INPUT,
+                                                    GHCB_ERR_INVALID_SCRATCH_AREA,
+                                                );
+                                                return Ok(cpu::VmExit::Ignore);
+                                            };
+
+                                            let mut buf = [0u8; GHCB_SHARED_SIZE];
+                                            // SAFETY: scratch_offset + total_bytes <= GHCB_SHARED_END <= HV_PAGE_SIZE,
+                                            // and ghcb points to the mmap'd HV_PAGE_SIZE GHCB overlay page.
+                                            let scratch_ptr =
+                                                unsafe { ghcb.cast::<u8>().add(scratch_offset) };
+                                            if is_write {
+                                                for (i, byte) in
+                                                    buf[..total_bytes].iter_mut().enumerate()
+                                                {
+                                                    // SAFETY: i < total_bytes and the range lies within the mapped GHCB page.
+                                                    *byte = unsafe {
+                                                        ptr::read_volatile(scratch_ptr.add(i))
+                                                    };
+                                                }
+                                                if let Some(vm_ops) = &self.vm_ops {
+                                                    for chunk in
+                                                        buf[..total_bytes].chunks_exact(len)
+                                                    {
+                                                        vm_ops
+                                                            .pio_write(port.into(), chunk)
+                                                            .map_err(|e| {
+                                                                cpu::HypervisorCpuError::RunVcpu(
+                                                                    e.into(),
+                                                                )
+                                                            })?;
+                                                    }
+                                                }
+                                            } else {
+                                                if let Some(vm_ops) = &self.vm_ops {
+                                                    for chunk in
+                                                        buf[..total_bytes].chunks_exact_mut(len)
+                                                    {
+                                                        vm_ops
+                                                            .pio_read(port.into(), chunk)
+                                                            .map_err(|e| {
+                                                                cpu::HypervisorCpuError::RunVcpu(
+                                                                    e.into(),
+                                                                )
+                                                            })?;
+                                                    }
+                                                }
+                                                for (i, &byte) in
+                                                    buf[..total_bytes].iter().enumerate()
+                                                {
+                                                    // SAFETY: i < total_bytes and the range lies within the mapped GHCB page.
+                                                    unsafe {
+                                                        ptr::write_volatile(
+                                                            scratch_ptr.add(i),
+                                                            byte,
+                                                        );
+                                                    }
+                                                }
+                                            }
+
+                                            self.clear_swexit_info1()?;
                                         }
                                     } else {
-                                        if let Some(vm_ops) = &self.vm_ops {
-                                            vm_ops
-                                                .pio_read(port.into(), &mut data[..len])
-                                                .map_err(|e| {
-                                                    cpu::HypervisorCpuError::RunVcpu(e.into())
-                                                })?;
-                                        }
-                                        set_svm_field_u64_ptr!(ghcb, rax, u64::from_le_bytes(data));
-                                    }
+                                        // SAFETY: Accessing the field from a mapped address
+                                        let mut data = unsafe {
+                                            ptr::read_volatile(ptr::addr_of!((*ghcb).rax))
+                                                .to_le_bytes()
+                                        };
 
-                                    // Clear the SW_EXIT_INFO1 register to indicate no error
-                                    self.clear_swexit_info1()?;
+                                        if is_write {
+                                            if let Some(vm_ops) = &self.vm_ops {
+                                                vm_ops
+                                                    .pio_write(port.into(), &data[..len])
+                                                    .map_err(|e| {
+                                                        cpu::HypervisorCpuError::RunVcpu(e.into())
+                                                    })?;
+                                            }
+                                        } else {
+                                            if let Some(vm_ops) = &self.vm_ops {
+                                                vm_ops
+                                                    .pio_read(port.into(), &mut data[..len])
+                                                    .map_err(|e| {
+                                                        cpu::HypervisorCpuError::RunVcpu(e.into())
+                                                    })?;
+                                            }
+                                            if len == 4 {
+                                                data[4..].fill(0);
+                                            }
+                                            set_svm_field_u64_ptr!(
+                                                ghcb,
+                                                rax,
+                                                u64::from_le_bytes(data)
+                                            );
+                                        }
+
+                                        // Clear the SW_EXIT_INFO1 register to indicate no error
+                                        self.clear_swexit_info1()?;
+                                    }
                                 }
                                 SVM_EXITCODE_MMIO_READ => {
                                     let src_gpa =
@@ -2720,5 +2873,38 @@ mod tests {
             assert!(!access.acquired.is_bit_set(pfn));
         }
         assert!(access.acquired.is_bit_set(6));
+    }
+
+    #[test]
+    fn ghcb_ioio_decode_and_scratch_bounds() {
+        for (bits, expected) in [
+            (1u32 << 4, Some(1)),
+            (1u32 << 5, Some(2)),
+            (1u32 << 6, Some(4)),
+            (0, None),
+            ((1 << 4) | (1 << 5), None),
+            ((1 << 4) | (1 << 6), None),
+        ] {
+            let info = hv_sev_vmgexit_port_info { as_uint32: bits };
+            assert_eq!(decode_ghcb_ioio_len(info), expected);
+        }
+
+        let ghcb_gpa = 0x2000_0000u64;
+        let shared = ghcb_gpa + GHCB_SHARED_START as u64;
+        assert_eq!(
+            ghcb_scratch_range(ghcb_gpa, shared, 4, 2),
+            Some((GHCB_SHARED_START, 8))
+        );
+        assert_eq!(
+            ghcb_scratch_range(ghcb_gpa, shared, GHCB_SHARED_SIZE as u64, 1),
+            Some((GHCB_SHARED_START, GHCB_SHARED_SIZE))
+        );
+        // Before shared buffer, past reserved tail, or overflowing count*len.
+        assert_eq!(ghcb_scratch_range(ghcb_gpa, shared - 1, 1, 1), None);
+        assert_eq!(
+            ghcb_scratch_range(ghcb_gpa, shared, GHCB_SHARED_SIZE as u64 + 1, 1),
+            None
+        );
+        assert_eq!(ghcb_scratch_range(ghcb_gpa, shared, u64::MAX, 2), None);
     }
 }
