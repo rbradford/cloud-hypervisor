@@ -428,6 +428,13 @@ impl VirtioPciCommonConfig {
                 }
             }
             0x08 => self.driver_feature_select,
+            0x0c => {
+                if self.driver_feature_select < 2 {
+                    (self.driver_features >> (self.driver_feature_select * 32)) as u32
+                } else {
+                    0
+                }
+            }
             _ => {
                 debug!("invalid virtio register dword read: 0x{offset:x}");
                 0
@@ -927,5 +934,42 @@ mod tests {
             regs.read(0x14, &mut read_back, &queues);
             assert_eq!(read_back[0] & fok != 0, accepted);
         }
+    }
+
+    #[test]
+    fn driver_feature_readback_returns_selected_word() {
+        let version_1 = 1u64 << VIRTIO_F_VERSION_1;
+        let device = Arc::new(Mutex::new(FeatureDevice {
+            offered: version_1 | 0x1234_5678,
+            acked: 0,
+        }));
+        let mut regs = make_regs(0);
+        regs.device = device;
+        let mut queues = vec![Queue::new(QUEUE_SIZE).unwrap()];
+
+        regs.write(0x08, &0u32.to_le_bytes(), &mut queues);
+        regs.write(0x0c, &0x1234_5678u32.to_le_bytes(), &mut queues);
+        regs.write(0x08, &1u32.to_le_bytes(), &mut queues);
+        regs.write(0x0c, &1u32.to_le_bytes(), &mut queues);
+
+        let read_word = |regs: &mut VirtioPciCommonConfig, queues: &mut [Queue], select: u32| {
+            regs.write(0x08, &select.to_le_bytes(), queues);
+            let mut buf = [0u8; 4];
+            regs.read(0x0c, &mut buf, queues);
+            u32::from_le_bytes(buf)
+        };
+
+        assert_eq!(read_word(&mut regs, &mut queues, 0), 0x1234_5678);
+        assert_eq!(read_word(&mut regs, &mut queues, 1), 1);
+        assert_eq!(read_word(&mut regs, &mut queues, 2), 0);
+
+        let status = (DEVICE_ACKNOWLEDGE | DEVICE_DRIVER | DEVICE_FEATURES_OK) as u8;
+        regs.write(0x14, &[status], &mut queues);
+        assert_eq!(read_word(&mut regs, &mut queues, 0), 0x1234_5678);
+        assert_eq!(read_word(&mut regs, &mut queues, 1), 1);
+
+        regs.reset();
+        assert_eq!(read_word(&mut regs, &mut queues, 0), 0);
+        assert_eq!(read_word(&mut regs, &mut queues, 1), 0);
     }
 }
