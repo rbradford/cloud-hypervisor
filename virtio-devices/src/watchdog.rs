@@ -16,12 +16,12 @@ use std::{ptr, result};
 
 use anyhow::{Context, anyhow};
 use event_monitor::event;
-use log::{error, info};
+use log::{debug, error, info};
 use seccompiler::SeccompAction;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use virtio_queue::{Queue, QueueT};
-use vm_memory::{Bytes, GuestAddressSpace, guest_memory};
+use vm_memory::{Bytes, GuestAddressSpace};
 use vm_migration::{Migratable, MigratableError, Pausable, Snapshot, Snapshottable, Transportable};
 use vm_virtio::AccessPlatform;
 use vm_virtio::checked_descriptor::QueueExt;
@@ -56,14 +56,8 @@ const WATCHDOG_TIMEOUT: u64 = WATCHDOG_TIMER_INTERVAL as u64 + 5;
 enum Error {
     #[error("Error programming timer fd")]
     TimerfdSetup(#[source] io::Error),
-    #[error("Descriptor chain too short")]
-    DescriptorChainTooShort,
     #[error("Failed adding used index")]
     QueueAddUsed(#[source] virtio_queue::Error),
-    #[error("Invalid descriptor")]
-    InvalidDescriptor,
-    #[error("Failed to write to guest memory")]
-    GuestMemoryWrite(#[source] guest_memory::Error),
 }
 
 struct WatchdogEpollHandler {
@@ -88,19 +82,32 @@ impl WatchdogEpollHandler {
         while let Some(mut desc_chain) =
             queue.pop_checked_chain(self.mem.memory(), self.access_platform.as_deref())
         {
-            let desc = desc_chain
-                .next()
-                .ok_or(Error::DescriptorChainTooShort)?
-                .map_err(|_| Error::InvalidDescriptor)?;
+            let Some(Ok(desc)) = desc_chain.next().filter(|desc| {
+                desc.as_ref()
+                    .is_ok_and(|d| d.is_write_only() && !d.is_empty())
+            }) else {
+                debug!(
+                    "Invalid watchdog descriptor chain at {}",
+                    desc_chain.head_index()
+                );
+                queue
+                    .add_used(desc_chain.memory(), desc_chain.head_index(), 0)
+                    .map_err(Error::QueueAddUsed)?;
+                used_descs = true;
+                continue;
+            };
 
-            if !desc.is_write_only() || desc.is_empty() {
-                return Err(Error::InvalidDescriptor);
+            if let Err(e) = desc_chain.memory().write_obj(1u8, desc.addr()) {
+                debug!(
+                    "Failed to write watchdog ping at {}: {e}",
+                    desc_chain.head_index()
+                );
+                queue
+                    .add_used(desc_chain.memory(), desc_chain.head_index(), 0)
+                    .map_err(Error::QueueAddUsed)?;
+                used_descs = true;
+                continue;
             }
-
-            desc_chain
-                .memory()
-                .write_obj(1u8, desc.addr())
-                .map_err(Error::GuestMemoryWrite)?;
 
             // If this is the first "ping" then setup the timer
             let mut last_ping_time = self.last_ping_time.lock().unwrap();
@@ -530,5 +537,40 @@ mod tests {
         let addr = guest_queue.used.ring[0].location;
         let len = u32::from_le(mem_guard.read_obj::<u32>(GuestAddress(addr.0 + 4)).unwrap());
         assert_eq!(len, 1);
+    }
+
+    #[test]
+    fn invalid_descriptors_do_not_prevent_a_watchdog_ping() {
+        let mem = GuestMemory::from_ranges(&[(GuestAddress(0), 0x10000)]).unwrap();
+        let mem_guard = mem.memory();
+        let guest_queue = VirtQueue::new(GuestAddress(0x1000), &*mem_guard, QUEUE_SIZE);
+        let write = VRING_DESC_F_WRITE as u16;
+        let invalid = [(0x5000, 1, 0), (0x4000, 0, write), (0x10000, 1, write)];
+        for (i, &(addr, len, flags)) in invalid.iter().enumerate() {
+            guest_queue.dtable[i].set(addr, len, flags, 0);
+            guest_queue.avail.ring[i].set(i as u16);
+        }
+        guest_queue.avail.idx.set(invalid.len() as u16);
+
+        let mut handler = test_handler(mem.clone(), guest_queue.create_queue(), None);
+        assert!(handler.process_queue().unwrap());
+        assert!(handler.last_ping_time.lock().unwrap().is_none());
+
+        // A valid ping after malformed chains still succeeds.
+        guest_queue.dtable[3].set(0x4000, 1, write, 0);
+        guest_queue.avail.ring[3].set(3);
+        guest_queue.avail.idx.set(4);
+        assert!(handler.process_queue().unwrap());
+        assert_eq!(guest_queue.used.idx.get(), 4);
+        for (i, entry) in guest_queue.used.ring.iter().take(4).enumerate() {
+            let addr = entry.location;
+            let id = u32::from_le(mem_guard.read_obj::<u32>(addr).unwrap());
+            let len = u32::from_le(mem_guard.read_obj::<u32>(GuestAddress(addr.0 + 4)).unwrap());
+            assert_eq!(id, i as u32);
+            assert_eq!(len, u32::from(i == 3));
+        }
+        assert_eq!(mem_guard.read_obj::<u8>(GuestAddress(0x4000)).unwrap(), 1);
+        assert_eq!(mem_guard.read_obj::<u8>(GuestAddress(0x5000)).unwrap(), 0);
+        assert!(handler.last_ping_time.lock().unwrap().is_some());
     }
 }
