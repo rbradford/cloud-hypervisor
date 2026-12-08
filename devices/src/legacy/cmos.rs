@@ -152,7 +152,7 @@ impl BusDevice for Cmos {
                 const UIP_HOLD_LENGTH: i64 = 8 * NANOSECONDS_PER_SECOND / 32768;
                 let update_in_progress =
                     i64::from(now.subsec_nanosecond()) >= NANOSECONDS_PER_SECOND - UIP_HOLD_LENGTH;
-                match self.index {
+                match self.index & INDEX_MASK {
                     0x00 => to_bcd(now.second() as u8),
                     0x02 => to_bcd(now.minute() as u8),
                     0x04 => to_bcd(now.hour() as u8),
@@ -166,10 +166,7 @@ impl BusDevice for Cmos {
                     // Bit 7 must be 1 (CMOS has power)
                     0x0d => 1 << 7,
                     0x32 => to_bcd((now.year() / 100) as u8),
-                    _ => {
-                        // self.index is always guaranteed to be in range via INDEX_MASK.
-                        self.data[(self.index & INDEX_MASK) as usize]
-                    }
+                    reg => self.data[reg as usize],
                 }
             }
             o => {
