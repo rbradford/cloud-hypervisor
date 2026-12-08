@@ -43,8 +43,6 @@ const N_GPIOS: u32 = 8;
 pub enum Error {
     #[error("Bad Write Offset: {0}")]
     BadWriteOffset(u64),
-    #[error("GPIO interrupt disabled by guest driver")]
-    GpioInterruptDisabled,
     #[error("Could not trigger GPIO interrupt")]
     GpioInterruptFailure(#[source] io::Error),
     #[error("Invalid GPIO Input key triggered: {0}")]
@@ -176,6 +174,16 @@ impl Gpio {
         self.istate |= !(self.data ^ self.iev) & self.isense;
     }
 
+    fn update(&mut self) -> Result<()> {
+        self.pl061_internal_update();
+        if (self.istate & self.im) != 0 {
+            self.interrupt
+                .trigger(0)
+                .map_err(Error::GpioInterruptFailure)?;
+        }
+        Ok(())
+    }
+
     fn handle_write(&mut self, offset: u64, val: u32) -> Result<()> {
         if offset < OFS_DATA {
             // In order to write to data register, the corresponding bits in the mask, resulting
@@ -217,7 +225,7 @@ impl Gpio {
                 }
             }
         }
-        Ok(())
+        self.update()
     }
 
     pub fn trigger_key(&mut self, key: u32) -> Result<()> {
@@ -227,28 +235,10 @@ impl Gpio {
             // By default, Input Pin is configured to detect both rising and falling edges.
             // So reverse the input pin data to generate a pulse.
             self.data |= !(self.data & mask) & mask;
-            self.pl061_internal_update();
-
-            match self.trigger_gpio_interrupt() {
-                Ok(_) | Err(Error::GpioInterruptDisabled) => return Ok(()),
-                Err(e) => return Err(e),
-            }
+            return self.update();
         }
 
         Err(Error::GpioTriggerKeyFailure(key))
-    }
-
-    fn trigger_gpio_interrupt(&self) -> Result<()> {
-        // Bits set to high in GPIOIE(Interrupt mask register) allow the corresponding pins to
-        // trigger their individual interrupts and then the combined GPIOINTR line.
-        if (self.istate & self.im) == 0 {
-            warn!("Failed to trigger GPIO input interrupt (disabled by guest OS)");
-            return Err(Error::GpioInterruptDisabled);
-        }
-        self.interrupt
-            .trigger(0)
-            .map_err(Error::GpioInterruptFailure)?;
-        Ok(())
     }
 }
 
@@ -451,5 +441,27 @@ mod tests {
         gpio.read(LEGACY_GPIO_MAPPED_IO_START, GPIO_ID_LOW, &mut data);
         let index = GPIO_ID_LOW + 3;
         assert_eq!(data[0], GPIO_ID[((index - GPIO_ID_LOW) >> 2) as usize]);
+    }
+
+    #[test]
+    fn test_gpio_unmask_delivers_latched_interrupt() {
+        let intr_evt = EventFd::new(libc::EFD_NONBLOCK).unwrap();
+        let mut gpio = Gpio::new(
+            String::from(GPIO_NAME),
+            Arc::new(TestInterrupt::new(intr_evt.try_clone().unwrap())),
+            None,
+        );
+        let mut data = [0; 4];
+
+        write_le_u32(&mut data, 1 << 3);
+        gpio.write(LEGACY_GPIO_MAPPED_IO_START, GPIOIBE, &data);
+        gpio.trigger_key(3).unwrap();
+        assert_eq!(
+            intr_evt.read().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+
+        gpio.write(LEGACY_GPIO_MAPPED_IO_START, GPIOIE, &data);
+        assert_eq!(intr_evt.read().unwrap(), 1);
     }
 }
