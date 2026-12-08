@@ -633,6 +633,18 @@ fn validate_queue_size(queue_size: u16) -> ValidationResult<()> {
     Ok(())
 }
 
+fn validate_cpu_affinity(host_cpus: &[usize]) -> ValidationResult<()> {
+    let max_affinity = 8 * size_of::<libc::cpu_set_t>();
+
+    for &cpu in host_cpus {
+        if cpu >= max_affinity {
+            return Err(ValidationError::CpuAffinityExceedsMax(cpu, max_affinity));
+        }
+    }
+
+    Ok(())
+}
+
 pub type Result<T> = result::Result<T, Error>;
 
 pub struct VmParams<'a> {
@@ -1883,6 +1895,10 @@ impl DiskConfig {
                 invalid.queue_index,
                 self.num_queues,
             ));
+        }
+
+        for affinity in &self.queue_affinity {
+            validate_cpu_affinity(&affinity.host_cpus)?;
         }
 
         if self.vhost_user && self.pci_common.iommu.attached() {
@@ -3803,20 +3819,8 @@ impl VmConfig {
         #[cfg(target_arch = "aarch64")]
         validate_gic_layout(self.cpus.max_vcpus)?;
 
-        for affinity in self
-            .cpus
-            .affinity
-            .iter()
-            .flat_map(|affinity| &affinity.host_cpus)
-        {
-            let max_affinity = 8 * size_of::<libc::cpu_set_t>();
-
-            if *affinity >= max_affinity {
-                return Err(ValidationError::CpuAffinityExceedsMax(
-                    *affinity,
-                    max_affinity,
-                ));
-            }
+        for affinity in &self.cpus.affinity {
+            validate_cpu_affinity(&affinity.host_cpus)?;
         }
 
         if self.memory.size == 0 && self.memory.zones.is_empty() {
@@ -8212,6 +8216,19 @@ id=\"{id}\",pci_segment={pci_segment},queue_sizes={queue_sizes}"
         assert_eq!(
             invalid_config.validate(),
             Err(ValidationError::InvalidQueueAffinity(1, 1))
+        );
+
+        let mut invalid_config = valid_config.clone();
+        invalid_config.disks = vec![DiskConfig {
+            queue_affinity: Box::new([VirtQueueAffinity {
+                queue_index: 0,
+                host_cpus: Box::new([1024]),
+            }]),
+            ..raw_disk_fixture()
+        }];
+        assert_eq!(
+            invalid_config.validate(),
+            Err(ValidationError::CpuAffinityExceedsMax(1024, 1024))
         );
 
         // A block queue size that is not a power of 2 is rejected.
