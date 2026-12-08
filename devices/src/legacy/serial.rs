@@ -352,7 +352,16 @@ impl BusDevice for Serial {
             LCR => self.line_control,
             MCR => self.modem_control,
             LSR => self.line_status,
-            MSR => self.modem_status,
+            MSR => {
+                if self.is_loop() {
+                    // OUT2 -> DCD, OUT1 -> RI, DTR -> DSR, RTS -> CTS
+                    ((self.modem_control & 0x0c) << 4)
+                        | ((self.modem_control & 0x02) << 3)
+                        | ((self.modem_control & 0x01) << 5)
+                } else {
+                    self.modem_status
+                }
+            }
             SCR => self.scratch,
             _ => 0,
         };
@@ -730,14 +739,21 @@ mod tests {
             None,
         );
 
+        let mut data = [0u8];
+        serial.read(0, MSR as u64, &mut data[..]);
+        assert_eq!(data[0], DEFAULT_MODEM_STATUS);
+
+        serial.write(0, MCR as u64, &[MCR_LOOP_BIT | 0x0a]);
+        serial.read(0, MSR as u64, &mut data[..]);
+        assert_eq!(data[0], 0x90);
+
         serial.write(0, MCR as u64, &[MCR_LOOP_BIT]);
         serial.write(0, DATA as u64, b"a");
         serial.write(0, DATA as u64, b"b");
         serial.write(0, DATA as u64, b"c");
 
-        let mut data = [0u8];
         serial.read(0, MSR as u64, &mut data[..]);
-        assert_eq!(data[0], DEFAULT_MODEM_STATUS);
+        assert_eq!(data[0], 0);
         serial.read(0, MCR as u64, &mut data[..]);
         assert_eq!(data[0], MCR_LOOP_BIT);
         serial.read(0, DATA as u64, &mut data[..]);
