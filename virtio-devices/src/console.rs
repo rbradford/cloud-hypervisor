@@ -423,6 +423,23 @@ impl ConsoleEpollHandler {
             None => self.endpoint.in_file().map(|f| f.as_raw_fd()),
         }
     }
+
+    fn update_console_size(&self) -> Result<(), EpollHelperError> {
+        if let Some(tty) = self.resizer.tty.as_ref() {
+            let (cols, rows) = get_win_size(tty);
+            let mut config = self.resizer.config.lock().unwrap();
+            config.update_console_size(cols, rows);
+            if self.resizer.acked_features.load(Ordering::Acquire) & (1u64 << VIRTIO_CONSOLE_F_SIZE)
+                != 0
+            {
+                self.interrupt_cb
+                    .trigger(VirtioInterruptType::Config)
+                    .context("Failed to signal console driver")
+                    .map_err(EpollHelperError::HandleEvent)?;
+            }
+        }
+        Ok(())
+    }
 }
 
 impl EpollHelperHandler for ConsoleEpollHandler {
@@ -478,10 +495,7 @@ impl EpollHelperHandler for ConsoleEpollHandler {
                     .read()
                     .context("Failed to get config event")
                     .map_err(EpollHelperError::HandleEvent)?;
-                self.interrupt_cb
-                    .trigger(VirtioInterruptType::Config)
-                    .context("Failed to signal console driver")
-                    .map_err(EpollHelperError::HandleEvent)?;
+                self.update_console_size()?;
             }
             RESIZE_EVENT => {
                 self.resize_pipe
@@ -490,7 +504,7 @@ impl EpollHelperHandler for ConsoleEpollHandler {
                     .read_exact(&mut [0])
                     .context("Failed to get resize event")
                     .map_err(EpollHelperError::HandleEvent)?;
-                self.resizer.update_console_size();
+                self.update_console_size()?;
             }
             SOCKET_EVENT => {
                 if let Some(console) = self.socket_console.as_mut() {
@@ -692,13 +706,8 @@ pub struct ConsoleResizer {
 
 impl ConsoleResizer {
     pub fn update_console_size(&self) {
-        if let Some(tty) = self.tty.as_ref() {
-            let (cols, rows) = get_win_size(tty);
-            self.config.lock().unwrap().update_console_size(cols, rows);
-            if self.acked_features.load(Ordering::Acquire) & (1u64 << VIRTIO_CONSOLE_F_SIZE) != 0 {
-                // Send the interrupt to the driver
-                let _ = self.config_evt.write(1);
-            }
+        if self.tty.is_some() {
+            let _ = self.config_evt.write(1);
         }
     }
 }
@@ -795,7 +804,13 @@ impl Console {
             acked_features: AtomicU64::new(acked_features),
         });
 
-        resizer.update_console_size();
+        if let Some(tty) = resizer.tty.as_ref() {
+            let (cols, rows) = get_win_size(tty);
+            console_config
+                .lock()
+                .unwrap()
+                .update_console_size(cols, rows);
+        }
 
         Ok((
             Console {
@@ -867,7 +882,7 @@ impl VirtioDevice for Console {
         self.common.activate(&queues, Arc::clone(&interrupt_cb))?;
         self.resizer
             .acked_features
-            .store(self.common.acked_features, Ordering::Relaxed);
+            .store(self.common.acked_features, Ordering::Release);
 
         if self.common.feature_acked(VIRTIO_CONSOLE_F_SIZE)
             && let Err(e) = interrupt_cb.trigger(VirtioInterruptType::Config)
@@ -1021,5 +1036,68 @@ mod tests {
         let mut received = [0u8; 5];
         mem.read_slice(&mut received, GuestAddress(0x3000)).unwrap();
         assert_eq!(&received, b"hello");
+    }
+
+    #[test]
+    fn resize_signals_config_interrupt_under_config_lock() {
+        struct LockCheckingInterrupt {
+            config: Arc<Mutex<VirtioConsoleConfig>>,
+            triggered: AtomicBool,
+        }
+
+        impl VirtioInterrupt for LockCheckingInterrupt {
+            fn trigger(&self, int_type: VirtioInterruptType) -> IoResult<()> {
+                assert!(matches!(int_type, VirtioInterruptType::Config));
+                self.config.try_lock().unwrap_err();
+                self.triggered.store(true, Ordering::Release);
+                Ok(())
+            }
+        }
+
+        let guest_memory = GuestMemory::from_ranges(&[(GuestAddress(0), 0x10000)]).unwrap();
+        let mem = guest_memory.memory();
+        let rx = GuestQ::new(GuestAddress(0x1000), &*mem, 4);
+        let tx = GuestQ::new(GuestAddress(0x2000), &*mem, 4);
+        let (mut pipe_tx, pipe_rx) = UnixStream::pair().unwrap();
+        let tty = OpenOptions::new().read(true).open("/dev/null").unwrap();
+        let config = Arc::new(Mutex::new(VirtioConsoleConfig::default()));
+        let interrupt = Arc::new(LockCheckingInterrupt {
+            config: Arc::clone(&config),
+            triggered: AtomicBool::new(false),
+        });
+        let evt = || EventFd::new(EFD_NONBLOCK).unwrap();
+        let config_evt = evt();
+        let resizer = Arc::new(ConsoleResizer {
+            config_evt: config_evt.try_clone().unwrap(),
+            tty: Some(tty),
+            config,
+            acked_features: AtomicU64::new(1u64 << VIRTIO_CONSOLE_F_SIZE),
+        });
+        let mut handler = ConsoleEpollHandler::new(
+            guest_memory.clone(),
+            rx.create_queue(),
+            tx.create_queue(),
+            Arc::clone(&interrupt) as Arc<dyn VirtioInterrupt>,
+            Arc::new(Mutex::new(VecDeque::new())),
+            resizer,
+            Endpoint::Null,
+            evt(),
+            evt(),
+            config_evt.try_clone().unwrap(),
+            Some(File::from(OwnedFd::from(pipe_rx))),
+            evt(),
+            evt(),
+            None,
+        );
+        let mut helper = EpollHelper::new(&handler.kill_evt, &handler.pause_evt).unwrap();
+        let resize_event = epoll::Event::new(epoll::Events::EPOLLIN, RESIZE_EVENT.into());
+
+        pipe_tx.write_all(&[1]).unwrap();
+        handler.handle_event(&mut helper, &resize_event).unwrap();
+        assert!(interrupt.triggered.load(Ordering::Acquire));
+        assert_eq!(
+            config_evt.read().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
     }
 }
