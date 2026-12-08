@@ -399,7 +399,9 @@ impl VirtioDevice for Net {
                 ctrl_q: CtrlQueue::new(
                     Vec::new(),
                     Arc::clone(&self.announce.pending),
-                    self.config.max_virtqueue_pairs,
+                    self.config
+                        .max_virtqueue_pairs
+                        .min((queues.len() / 2) as u16),
                     Arc::new(AtomicU16::new(1)),
                     self.vu_common.virtio_common.acked_features,
                 ),

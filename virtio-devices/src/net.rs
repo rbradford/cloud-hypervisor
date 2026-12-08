@@ -949,7 +949,7 @@ impl VirtioDevice for Net {
                 ctrl_q: CtrlQueue::new(
                     self.taps.clone(),
                     Arc::clone(&self.announce.pending),
-                    self.config.max_virtqueue_pairs,
+                    self.config.max_virtqueue_pairs.min(qp_threads),
                     Arc::clone(&self.curr_queue_pairs),
                     self.common.acked_features,
                 ),

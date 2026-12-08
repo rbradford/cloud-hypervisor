@@ -16,7 +16,8 @@ use virtio_bindings::virtio_net::{
     VIRTIO_NET_CTRL_RX_NOMULTI, VIRTIO_NET_CTRL_RX_NOUNI, VIRTIO_NET_CTRL_RX_PROMISC,
     VIRTIO_NET_CTRL_VLAN, VIRTIO_NET_CTRL_VLAN_ADD, VIRTIO_NET_CTRL_VLAN_DEL, VIRTIO_NET_ERR,
     VIRTIO_NET_F_CTRL_GUEST_OFFLOADS, VIRTIO_NET_F_GUEST_CSUM, VIRTIO_NET_F_GUEST_ECN,
-    VIRTIO_NET_F_GUEST_TSO4, VIRTIO_NET_F_GUEST_TSO6, VIRTIO_NET_F_GUEST_UFO, VIRTIO_NET_OK,
+    VIRTIO_NET_F_GUEST_TSO4, VIRTIO_NET_F_GUEST_TSO6, VIRTIO_NET_F_GUEST_UFO, VIRTIO_NET_F_MQ,
+    VIRTIO_NET_OK,
 };
 use virtio_queue::{Queue, QueueT};
 use vm_memory::{Bytes, GuestMemoryBackend, GuestMemoryError};
@@ -152,7 +153,10 @@ impl CtrlQueue {
                         .memory()
                         .read_obj::<u16>(data_desc_addr)
                         .map_err(Error::GuestMemory)?;
-                    let ok = if u32::from(ctrl_hdr.cmd) != VIRTIO_NET_CTRL_MQ_VQ_PAIRS_SET {
+                    let ok = if (self.acked_features & (1 << VIRTIO_NET_F_MQ)) == 0 {
+                        debug!("Rejecting MQ VQ pairs set: VIRTIO_NET_F_MQ not negotiated");
+                        false
+                    } else if u32::from(ctrl_hdr.cmd) != VIRTIO_NET_CTRL_MQ_VQ_PAIRS_SET {
                         warn!("Unsupported command: {}", ctrl_hdr.cmd);
                         false
                     } else if (queue_pairs < VIRTIO_NET_CTRL_MQ_VQ_PAIRS_MIN as u16)
@@ -381,7 +385,11 @@ mod tests {
     /// Build a three-descriptor VIRTIO_NET_CTRL_MQ_VQ_PAIRS_SET request
     /// (readable header, readable le16 payload, writable status) and return the
     /// status byte the device wrote.
-    fn run_mq_vq_pairs_set(requested: u16, max_virtqueue_pairs: u16) -> (u8, u16) {
+    fn run_mq_vq_pairs_set(
+        requested: u16,
+        max_virtqueue_pairs: u16,
+        acked_features: u64,
+    ) -> (u8, u16) {
         const MEM_SIZE: usize = 0x20_0000;
         const QSIZE: u16 = 4;
         const QUEUE_ADDR: u64 = 0x0014_0000;
@@ -429,7 +437,7 @@ mod tests {
             Arc::new(AtomicBool::new(false)),
             max_virtqueue_pairs,
             Arc::clone(&curr_queue_pairs),
-            0,
+            acked_features,
         );
         ctrl_q.process(&mem, &mut queue, None).unwrap();
 
@@ -441,19 +449,22 @@ mod tests {
 
     #[test]
     fn test_process_mq_vq_pairs_set_within_max_is_accepted() {
+        let mq = 1 << VIRTIO_NET_F_MQ;
         // The spec permits any value up to max_virtqueue_pairs, so a request
         // for exactly that many pairs must be acknowledged.
-        assert_eq!(run_mq_vq_pairs_set(4, 4), (VIRTIO_NET_OK as u8, 4));
-        assert_eq!(run_mq_vq_pairs_set(1, 4), (VIRTIO_NET_OK as u8, 1));
+        assert_eq!(run_mq_vq_pairs_set(4, 4, mq), (VIRTIO_NET_OK as u8, 4));
+        assert_eq!(run_mq_vq_pairs_set(1, 4, mq), (VIRTIO_NET_OK as u8, 1));
     }
 
     #[test]
     fn test_process_mq_vq_pairs_set_above_max_is_rejected() {
+        let mq = 1 << VIRTIO_NET_F_MQ;
         // "The driver MUST NOT request a virtqueue_pairs of 0 or greater than
         // max_virtqueue_pairs in the device configuration space."
         // Such a request must not be acknowledged as successful.
-        assert_eq!(run_mq_vq_pairs_set(5, 4), (VIRTIO_NET_ERR as u8, 1));
-        assert_eq!(run_mq_vq_pairs_set(0, 4), (VIRTIO_NET_ERR as u8, 1));
+        assert_eq!(run_mq_vq_pairs_set(5, 4, mq), (VIRTIO_NET_ERR as u8, 1));
+        assert_eq!(run_mq_vq_pairs_set(0, 4, mq), (VIRTIO_NET_ERR as u8, 1));
+        assert_eq!(run_mq_vq_pairs_set(2, 4, 0), (VIRTIO_NET_ERR as u8, 1));
     }
 
     #[test]
