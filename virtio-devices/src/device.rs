@@ -334,6 +334,7 @@ impl VirtioCommon {
     }
 
     pub fn reset(&mut self) {
+        self.acked_features = 0;
         self.queue_evts.clear();
         self.workers = None;
         self.pause_common.reset();

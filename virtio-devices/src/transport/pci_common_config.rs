@@ -195,6 +195,7 @@ impl VirtioPciCommonConfig {
         self.device_feature_select = 0;
         self.driver_feature_select = 0;
         self.driver_features = 0;
+        self.device.lock().unwrap().ack_features(0);
         self.queue_select = 0;
         self.msix_config
             .store(VIRTQ_MSI_NO_VECTOR, Ordering::Release);
@@ -805,6 +806,7 @@ mod tests {
         // After a reset, the next negotiation starts from no features, as
         // OpenBSD's vio needs when it negotiates again without TSO.
         regs.reset();
+        assert_eq!(device.lock().unwrap().0, 0);
         regs.write(0x0c, &0b100u32.to_le_bytes(), &mut queues);
         assert_eq!(device.lock().unwrap().0, 0b100);
     }
