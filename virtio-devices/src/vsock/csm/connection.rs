@@ -1231,6 +1231,43 @@ mod tests {
     }
 
     #[test]
+    fn test_rx_data_clamps_to_max_pkt_buf_size() {
+        let mut ctx = CsmTestContext::new_established();
+        let max_pkt = super::super::super::defs::MAX_PKT_BUF_SIZE;
+        let large_cap = (max_pkt * 2) as u32;
+        ctx.conn.peer_buf_alloc = large_cap;
+
+        let mut handler_ctx = ctx._vsock_test_ctx.create_epoll_handler_context();
+        handler_ctx.guest_rxvq.dtable[1].len.set(large_cap);
+        let mut pkt = VsockPacket::from_rx_virtq_head(
+            &mut handler_ctx.handler.queues[0]
+                .iter(&*ctx._vsock_test_ctx.map)
+                .unwrap()
+                .next()
+                .unwrap(),
+            &handler_ctx.handler.mem,
+            None,
+        )
+        .unwrap();
+
+        let data: Vec<u8> = (0..max_pkt + 16).map(|i| (i & 0xff) as u8).collect();
+        ctx.set_stream(TestStream::new_with_read_buf(&data));
+        ctx.notify_epollin();
+
+        ctx.conn.recv_pkt(&mut pkt).unwrap();
+        assert_eq!(pkt.len() as usize, max_pkt);
+        pkt.commit_hdr(&*ctx._vsock_test_ctx.map).unwrap();
+        assert_eq!(ctx.conn.rx_cnt.0 as usize, max_pkt);
+        assert!(ctx.conn.has_pending_rx());
+
+        ctx.conn.recv_pkt(&mut pkt).unwrap();
+        assert_eq!(pkt.len() as usize, 16);
+        pkt.commit_hdr(&*ctx._vsock_test_ctx.map).unwrap();
+        assert_eq!(ctx.conn.rx_cnt.0 as usize, data.len());
+        assert!(!ctx.conn.has_pending_rx());
+    }
+
+    #[test]
     fn test_local_close() {
         let mut ctx = CsmTestContext::new_established();
         let mut stream = TestStream::new();

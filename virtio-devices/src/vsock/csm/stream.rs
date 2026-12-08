@@ -10,6 +10,7 @@ use std::path::Path;
 use vm_memory::{ReadVolatile, WriteVolatile};
 
 use super::super::SocketType;
+use super::super::defs::MAX_PKT_BUF_SIZE;
 use super::super::packet::VsockPacket;
 use super::transport::{PayloadRead, RxState, SendResult, Transport, TxState};
 use super::txbuf::TxBuf;
@@ -55,11 +56,12 @@ impl<S: Read + ReadVolatile + Write + WriteVolatile + AsRawFd> Transport for Str
 
     fn receive(&mut self, pkt: &mut VsockPacket, credit: usize, _: u32) -> io::Result<PayloadRead> {
         let capacity = pkt.buf_capacity().ok_or(io::ErrorKind::InvalidInput)?;
-        let len = pkt.read_volatile_from(&mut self.stream, capacity.min(credit))?;
+        let max_len = capacity.min(MAX_PKT_BUF_SIZE);
+        let len = pkt.read_volatile_from(&mut self.stream, max_len.min(credit))?;
         Ok(PayloadRead {
             len,
             eof: len == 0,
-            more: len == capacity && credit > len,
+            more: len == max_len && credit > len,
             waiting_credit: false,
         })
     }
