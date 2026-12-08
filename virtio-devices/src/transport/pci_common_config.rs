@@ -139,8 +139,8 @@ pub struct VirtioPciCommonConfig {
     pub driver_status: Arc<AtomicU8>,
     pub config_generation: Arc<AtomicU8>,
     /// Set when a Config interrupt fires. Cleared on the next read of
-    /// the device specific configuration region, which also bumps
-    /// config_generation.
+    /// config_generation or the device specific configuration region, which
+    /// also bumps config_generation.
     pub config_changed: Arc<AtomicBool>,
     pub device_feature_select: u32,
     pub driver_feature_select: u32,
@@ -172,9 +172,9 @@ impl VirtioPciCommonConfig {
         }
     }
 
-    /// If a Config interrupt has fired since the last device specific
-    /// configuration read, increment config_generation and clear the
-    /// pending flag.
+    /// If a Config interrupt has fired since the last config_generation or
+    /// device specific configuration read, increment config_generation and
+    /// clear the pending flag.
     pub fn consume_config_change(&self) {
         if self.config_changed.swap(false, Ordering::AcqRel) {
             // Wrap at u8 max is intentional per the virtio spec.
@@ -270,7 +270,10 @@ impl VirtioPciCommonConfig {
         // The driver is only allowed to do aligned, properly sized access.
         match offset {
             0x14 => self.driver_status.load(Ordering::Acquire),
-            0x15 => self.config_generation.load(Ordering::Acquire),
+            0x15 => {
+                self.consume_config_change();
+                self.config_generation.load(Ordering::Acquire)
+            }
             _ => {
                 debug!("invalid virtio config byte read: 0x{offset:x}");
                 0
@@ -808,6 +811,21 @@ mod tests {
         regs.config_changed.store(true, Ordering::Release);
         regs.consume_config_change();
         assert_eq!(regs.config_generation.load(Ordering::Acquire), 0x00);
+    }
+
+    #[test]
+    fn reading_config_generation_consumes_pending_change() {
+        let mut regs = make_regs(0x10);
+        let queues = vec![Queue::new(QUEUE_SIZE).unwrap()];
+        regs.config_changed.store(true, Ordering::Release);
+
+        let mut generation = [0u8; 1];
+        regs.read(0x15, &mut generation, &queues);
+        assert_eq!(generation[0], 0x11);
+        assert!(!regs.config_changed.load(Ordering::Acquire));
+
+        regs.read(0x15, &mut generation, &queues);
+        assert_eq!(generation[0], 0x11);
     }
 
     #[test]
