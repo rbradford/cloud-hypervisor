@@ -220,18 +220,11 @@ impl Bus {
     /// Removes all entries referencing the given device.
     pub fn remove_by_device(&self, device: &dyn BusDeviceSync) -> Result<()> {
         let mut device_list = self.devices.write().unwrap();
-        let mut remove_key_list = Vec::new();
-
-        for (key, value) in device_list.iter() {
-            let value = value.upgrade().unwrap();
-            if ptr::addr_eq(Arc::as_ptr(&value), device) {
-                remove_key_list.push(*key);
-            }
-        }
-
-        for key in remove_key_list.iter() {
-            device_list.remove(key);
-        }
+        device_list.retain(|_, value| {
+            value
+                .upgrade()
+                .is_some_and(|value| !ptr::addr_eq(Arc::as_ptr(&value), device))
+        });
 
         Ok(())
     }
@@ -484,5 +477,19 @@ mod tests {
             Error::UnassignedAddressRange(addr) if addr == 0x10
         );
         assert_eq!(values, [BUS_UNASSIGNED_READ_VALUE; 4]);
+    }
+
+    #[test]
+    fn bus_remove_by_device_prunes_expired_entries() {
+        let bus = Bus::new();
+        let dropped: Arc<dyn BusDeviceSync> = Arc::new(DummyDevice);
+        let live: Arc<dyn BusDeviceSync> = Arc::new(DummyDevice);
+        bus.insert(Arc::clone(&dropped), 0x10, 0x10).unwrap();
+        bus.insert(Arc::clone(&live), 0x20, 0x10).unwrap();
+        drop(dropped);
+
+        bus.remove_by_device(live.as_ref()).unwrap();
+        bus.read(0x20, &mut [0]).unwrap_err();
+        bus.insert(live, 0x10, 0x10).unwrap();
     }
 }
