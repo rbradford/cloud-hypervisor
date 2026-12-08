@@ -435,9 +435,9 @@ impl VmOps for VmOpsHandler {
                 debug!("Guest MMIO write failed: {error}");
             }
             Ok(Some(barrier)) => {
-                info!("Waiting for barrier");
+                debug!("Waiting for barrier");
                 barrier.wait();
-                info!("Barrier released");
+                debug!("Barrier released");
             }
             _ => {}
         }
@@ -459,9 +459,9 @@ impl VmOps for VmOpsHandler {
                 debug!("Guest PIO write failed: {error}");
             }
             Ok(Some(barrier)) => {
-                info!("Waiting for barrier");
+                debug!("Waiting for barrier");
                 barrier.wait();
-                info!("Barrier released");
+                debug!("Barrier released");
             }
             _ => {}
         }

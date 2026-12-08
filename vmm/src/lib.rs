@@ -2361,7 +2361,7 @@ impl Vmm {
                     }
                     EpollDispatch::ActivateVirtioDevices => {
                         let count = self.activate_evt.read().map_err(Error::EventFdRead)?;
-                        info!("Trying to activate pending virtio devices: count = {count}");
+                        debug!("Trying to activate pending virtio devices: count = {count}");
                         match &self.vm {
                             VmOwnership::Owned(vm) => {
                                 vm.activate_virtio_devices()
