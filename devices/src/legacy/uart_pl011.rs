@@ -40,6 +40,9 @@ const UARTICR: u64 = 17;
 const UARTDMACR: u64 = 18;
 const UARTDEBUG: u64 = 0x3c0;
 
+const UARTIBRD_MASK: u32 = 0xffff;
+const UARTFBRD_MASK: u32 = 0x3f;
+
 const PL011_INT_TX: u32 = 0x20;
 const PL011_INT_RX: u32 = 0x10;
 
@@ -147,8 +150,8 @@ impl Pl011 {
                 state.int_level,
                 state.read_fifo.into(),
                 state.ilpr,
-                state.ibrd,
-                state.fbrd,
+                state.ibrd & UARTIBRD_MASK,
+                state.fbrd & UARTFBRD_MASK,
                 state.ifl,
                 state.read_count,
                 state.read_trigger,
@@ -257,12 +260,13 @@ impl Pl011 {
     }
 
     fn pl011_get_baudrate(&self) -> u32 {
-        if self.fbrd == 0 {
+        if self.ibrd == 0 {
             return 0;
         }
 
-        let clk = 24_000_000; // We set the APB_PLCK to 24M in device tree
-        (clk / ((self.ibrd << 6) + self.fbrd)) << 2
+        let clk: u64 = 24_000_000; // We set the APB_PLCK to 24M in device tree
+        let div = (u64::from(self.ibrd) << 6) + u64::from(self.fbrd);
+        ((clk / div) << 2) as u32
     }
 
     fn pl011_trace_baudrate_change(&self) {
@@ -297,11 +301,11 @@ impl Pl011 {
                 self.ilpr = val;
             }
             UARTIBRD => {
-                self.ibrd = val;
+                self.ibrd = val & UARTIBRD_MASK;
                 self.pl011_trace_baudrate_change();
             }
             UARTFBRD => {
-                self.fbrd = val;
+                self.fbrd = val & UARTFBRD_MASK;
                 self.pl011_trace_baudrate_change();
             }
             UARTLCR_H => {
@@ -617,5 +621,27 @@ mod tests {
         let mut data = [0u8; 4];
         pl011.read(0, UARTFR << 2, &mut data);
         assert_ne!(u32::from_le_bytes(data) & PL011_FLAG_RXFE, 0);
+    }
+
+    #[test]
+    fn pl011_baudrate_masks_divisors() {
+        let intr_evt = EventFd::new(0).unwrap();
+        let mut pl011 = Pl011::new(
+            String::from(SERIAL_NAME),
+            Arc::new(TestInterrupt::new(intr_evt)),
+            None,
+            Instant::now(),
+            None,
+        );
+
+        pl011.write(0, UARTIBRD << 2, &0x03ff_ffffu32.to_le_bytes());
+        pl011.write(0, UARTFBRD << 2, &0x40u32.to_le_bytes());
+
+        assert_eq!(pl011.ibrd, UARTIBRD_MASK);
+        assert_eq!(pl011.fbrd, 0);
+        assert!(pl011.pl011_get_baudrate() > 0);
+
+        pl011.write(0, UARTIBRD << 2, &0u32.to_le_bytes());
+        assert_eq!(pl011.pl011_get_baudrate(), 0);
     }
 }
