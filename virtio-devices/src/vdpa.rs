@@ -243,6 +243,7 @@ impl Vdpa {
             .set_backend_features(self.backend_features)
             .map_err(Error::SetBackendFeatures)?;
 
+        self.enabled_queues.clear();
         for (queue_index, queue, queue_evt) in queues.iter() {
             let queue_max_size = queue.max_size();
             let queue_size = queue.size();
@@ -476,6 +477,7 @@ impl VirtioDevice for Vdpa {
         if let Err(e) = self.reset_vdpa() {
             error!("Failed to reset vhost-vdpa: {e}");
         }
+        self.enabled_queues.clear();
 
         event!("vdpa", "reset", "id", &self.id);
 
@@ -781,9 +783,11 @@ mod tests {
         };
 
         let mut config = [0u8; 4];
+        vdpa.enabled_queues.insert(2, true);
         vdpa.read_config(0, &mut config);
         vdpa.write_config(0, &config);
         vdpa.reset();
+        assert!(vdpa.enabled_queues.is_empty());
         assert_matches!(
             vdpa.activate(context),
             Err(ActivateError::ActivateVdpa(Error::MissingDevice))
