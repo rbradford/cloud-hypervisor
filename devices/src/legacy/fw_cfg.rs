@@ -84,6 +84,7 @@ const FW_CFG_SETUP_SIZE: u16 = 0x17;
 const FW_CFG_SETUP_DATA: u16 = 0x18;
 const FW_CFG_FILE_DIR: u16 = 0x19;
 const FW_CFG_KNOWN_ITEMS: usize = 0x20;
+const FW_CFG_WRITE_CHANNEL: u16 = 0x4000;
 
 pub const FW_CFG_FILE_FIRST: u16 = 0x20;
 pub const FW_CFG_DMA_SIGNATURE_CONTENT: [u8; 8] = *b"QEMU CFG";
@@ -398,7 +399,7 @@ impl FwCfg {
         known_items[FW_CFG_FILE_DIR as usize] = FwCfgContent::Bytes(file_buf);
 
         FwCfg {
-            selector: state.selector,
+            selector: state.selector & !FW_CFG_WRITE_CHANNEL,
             data_offset: state.data_offset,
             dma_address: state.dma_address,
             items: vec![],
@@ -546,7 +547,7 @@ impl FwCfg {
         {
             Ok(&item.content)
         } else {
-            error!("fw_cfg: selector {:#x} does not exist.", self.selector);
+            debug!("fw_cfg: selector {:#x} does not exist.", self.selector);
             Err(ErrorKind::NotFound.into())
         }
     }
@@ -577,7 +578,7 @@ impl FwCfg {
         };
         let control = AccessControl(u32::from_be(dma_access.control_be));
         if control.select() {
-            self.selector = control.selector();
+            self.selector = control.selector() & !FW_CFG_WRITE_CHANNEL;
             self.data_offset = 0;
         }
         let len = u32::from_be(dma_access.length_be);
@@ -597,7 +598,7 @@ impl FwCfg {
         };
         let mut access_resp = AccessControl(0);
         if let Err(e) = ret {
-            error!("fw_cfg: dma operation {dma_access:x?}: {e}");
+            debug!("fw_cfg: dma operation {dma_access:x?}: {e}");
             access_resp.set_error(true);
         }
         if let Err(e) = self.memory.memory().write_slice(
@@ -799,7 +800,7 @@ impl BusDevice for FwCfg {
     fn read(&mut self, _base: u64, offset: u64, data: &mut [u8]) {
         match (offset, data.len()) {
             (FW_CFG_SELECTOR_OFFSET, _) => {
-                error!("fw_cfg: selector register is write-only.");
+                debug!("fw_cfg: selector register is write-only.");
             }
             (FW_CFG_DATA_OFFSET, _) => self.read_data(data),
             (FW_CFG_DMA_HI_OFFSET, 4) => data.copy_from_slice(&FW_CFG_DMA_SIGNATURE_CONTENT[..4]),
@@ -825,10 +826,10 @@ impl BusDevice for FwCfg {
                 let val = u16::from_le_bytes(buf);
                 #[cfg(target_arch = "aarch64")]
                 let val = u16::from_be_bytes(buf);
-                self.selector = val;
+                self.selector = val & !FW_CFG_WRITE_CHANNEL;
                 self.data_offset = 0;
             }
-            (FW_CFG_DATA_OFFSET, 1) => error!("fw_cfg: data register is read-only."),
+            (FW_CFG_DATA_OFFSET, 1) => debug!("fw_cfg: data register is read-only."),
             #[cfg(target_arch = "aarch64")]
             (FW_CFG_DMA_HI_OFFSET, 8) => {
                 let mut buf = [0u8; 8];
