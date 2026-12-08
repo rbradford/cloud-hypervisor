@@ -567,10 +567,6 @@ pub enum DeviceManagerError {
     #[error("Failed to notify the VM Generation ID change")]
     VmGenIdNotification(#[source] io::Error),
 
-    /// Failed to do AArch64 GPIO power button notification
-    #[cfg(target_arch = "aarch64")]
-    #[error("Failed to do AArch64 GPIO power button notification")]
-    AArch64PowerButtonNotification(#[source] legacy::GpioDeviceError),
     /// Failed to add DMA mapping handler to virtio-mem device.
     #[error("Failed to add DMA mapping handler to virtio-mem device")]
     AddDmaMappingHandlerVirtioMem(#[source] mem::Error),
@@ -6065,22 +6061,24 @@ impl DeviceManager {
         // 2. Users will use ACPI+UEFI boot.
 
         // Trigger a GPIO pin 3 event to satisfy use case 1.
-        self.gpio_device
+        if let Err(e) = self
+            .gpio_device
             .as_ref()
             .unwrap()
             .lock()
             .unwrap()
             .trigger_key(3)
-            .map_err(DeviceManagerError::AArch64PowerButtonNotification)?;
+        {
+            warn!("Failed to trigger GPIO power button: {e}");
+        }
         // Trigger a GED power button event to satisfy use case 2.
-        return self
-            .ged_notification_device
+        self.ged_notification_device
             .as_ref()
             .unwrap()
             .lock()
             .unwrap()
             .notify(AcpiNotificationFlags::POWER_BUTTON_CHANGED)
-            .map_err(DeviceManagerError::PowerButtonNotification);
+            .map_err(DeviceManagerError::PowerButtonNotification)
     }
 
     pub fn iommu_attached_devices(&self) -> &Option<(PciBdf, Vec<PciBdf>)> {
