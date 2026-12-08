@@ -80,7 +80,6 @@ const VIRTIO_MEM_RESP_NACK: u16 = 1;
 // - VIRTIO_MEM_REQ_PLUG
 // - VIRTIO_MEM_REQ_UNPLUG
 // - VIRTIO_MEM_REQ_UNPLUG_ALL
-#[expect(dead_code)]
 const VIRTIO_MEM_RESP_BUSY: u16 = 2;
 
 // Error in request (e.g. addresses/alignment), applicable for
@@ -548,13 +547,8 @@ impl MemEpollHandler {
 
         if !plug && let Err(e) = self.discard_memory_range(offset, size) {
             error!("failed discarding memory range: {e}");
-            return VIRTIO_MEM_RESP_ERROR;
+            return VIRTIO_MEM_RESP_BUSY;
         }
-
-        self.blocks_state
-            .lock()
-            .unwrap()
-            .set_range(first_block_index, nb_blocks as usize, plug);
 
         let handlers: Vec<_> = self
             .dma_mapping_handlers
@@ -564,19 +558,35 @@ impl MemEpollHandler {
             .filter_map(Weak::upgrade)
             .collect();
         if plug {
-            let mut gpa = addr;
-            for _ in 0..nb_blocks {
-                for handler in &handlers {
+            for block in 0..nb_blocks {
+                let gpa = addr + u64::from(block) * config.block_size;
+                for (handler_idx, handler) in handlers.iter().enumerate() {
                     if let Err(e) = handler.map(gpa, gpa, config.block_size) {
                         error!(
                             "Failed DMA mapping addr 0x{gpa:x} size 0x{:x}: {e}",
                             config.block_size
                         );
-                        return VIRTIO_MEM_RESP_ERROR;
+                        for rollback_block in 0..=block {
+                            let rollback_gpa = addr + u64::from(rollback_block) * config.block_size;
+                            let count = if rollback_block == block {
+                                handler_idx
+                            } else {
+                                handlers.len()
+                            };
+                            for rollback_handler in &handlers[..count] {
+                                if let Err(unmap_err) =
+                                    rollback_handler.unmap(rollback_gpa, config.block_size)
+                                {
+                                    error!(
+                                        "Failed rolling back DMA mapping addr 0x{rollback_gpa:x} size 0x{:x}: {unmap_err}",
+                                        config.block_size
+                                    );
+                                }
+                            }
+                        }
+                        return VIRTIO_MEM_RESP_BUSY;
                     }
                 }
-
-                gpa += config.block_size;
             }
 
             config.plugged_size += size;
@@ -584,12 +594,16 @@ impl MemEpollHandler {
             for handler in &handlers {
                 if let Err(e) = handler.unmap(addr, size) {
                     error!("Failed DMA unmapping addr 0x{addr:x} size 0x{size:x}: {e}");
-                    return VIRTIO_MEM_RESP_ERROR;
                 }
             }
 
-            config.plugged_size -= size;
+            config.plugged_size = config.plugged_size.saturating_sub(size);
         }
+
+        self.blocks_state
+            .lock()
+            .unwrap()
+            .set_range(first_block_index, nb_blocks as usize, plug);
 
         VIRTIO_MEM_RESP_ACK
     }
@@ -1209,5 +1223,81 @@ mod tests {
             handler.state_change_request(VIRTIO_MEM_DEFAULT_BLOCK_SIZE, 1, true),
             VIRTIO_MEM_RESP_NACK
         );
+    }
+
+    #[test]
+    fn failed_plug_rolls_back_dma_and_keeps_state_consistent() {
+        struct FailAtIova {
+            fail_iova: u64,
+            unmaps: Mutex<Vec<(u64, u64)>>,
+        }
+
+        impl ExternalDmaMapping for FailAtIova {
+            fn map(
+                &self,
+                iova: u64,
+                gpa: u64,
+                size: u64,
+            ) -> result::Result<(), ExternalDmaMappingError> {
+                if iova == self.fail_iova {
+                    return Err(ExternalDmaMappingError::Map {
+                        iova,
+                        gpa,
+                        size,
+                        source: io::Error::other("map failed").into(),
+                    });
+                }
+                Ok(())
+            }
+
+            fn unmap(&self, iova: u64, size: u64) -> result::Result<(), ExternalDmaMappingError> {
+                self.unmaps.lock().unwrap().push((iova, size));
+                Ok(())
+            }
+        }
+
+        let block_size = VIRTIO_MEM_DEFAULT_BLOCK_SIZE;
+        let mut handler = test_handler(4, 2 * block_size);
+        let first = Arc::new(RecordingDmaMapping::default());
+        let second = Arc::new(FailAtIova {
+            fail_iova: block_size,
+            unmaps: Mutex::new(Vec::new()),
+        });
+        {
+            let mut handlers = handler.dma_mapping_handlers.lock().unwrap();
+            handlers.insert(
+                VirtioMemMappingSource::Container,
+                Arc::downgrade(&(Arc::clone(&first) as Arc<dyn ExternalDmaMapping>)),
+            );
+            handlers.insert(
+                VirtioMemMappingSource::Device(0),
+                Arc::downgrade(&(Arc::clone(&second) as Arc<dyn ExternalDmaMapping>)),
+            );
+        }
+
+        assert_eq!(
+            handler.state_change_request(0, 2, true),
+            VIRTIO_MEM_RESP_BUSY
+        );
+        assert_eq!(
+            *first.unmaps.lock().unwrap(),
+            vec![(0, block_size), (block_size, block_size)]
+        );
+        assert_eq!(*second.unmaps.lock().unwrap(), vec![(0, block_size)]);
+        assert_eq!(handler.config.lock().unwrap().plugged_size, 0);
+        assert!(
+            handler
+                .blocks_state
+                .lock()
+                .unwrap()
+                .is_range_state(0, 2, false)
+        );
+
+        // A later UNPLUG must be rejected without underflowing plugged_size.
+        assert_eq!(
+            handler.state_change_request(0, 2, false),
+            VIRTIO_MEM_RESP_ERROR
+        );
+        assert_eq!(handler.config.lock().unwrap().plugged_size, 0);
     }
 }
