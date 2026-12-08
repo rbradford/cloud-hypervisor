@@ -39,7 +39,7 @@ use vm_allocator::page_size::{
 };
 use vm_allocator::{GuestMemory, GuestRegion, GuestRegionError, MemorySlotAllocator};
 use vm_device::Resource;
-use vm_device::dma_mapping::{ExternalDmaMapping, ExternalDmaMappingError};
+use vm_device::dma_mapping::{DmaMapFlags, ExternalDmaMapping, ExternalDmaMappingError};
 use vm_device::interrupt::{
     InterruptIndex, InterruptManager, InterruptSourceGroup, MsiIrqGroupConfig,
 };
@@ -3327,6 +3327,25 @@ where
     M::M: GuestMemoryBackend,
 {
     fn map(&self, iova: u64, gpa: u64, size: u64) -> result::Result<(), ExternalDmaMappingError> {
+        self.map_with_flags(iova, gpa, size, DmaMapFlags::READ | DmaMapFlags::WRITE)
+    }
+
+    fn map_with_flags(
+        &self,
+        iova: u64,
+        gpa: u64,
+        size: u64,
+        flags: DmaMapFlags,
+    ) -> result::Result<(), ExternalDmaMappingError> {
+        if flags.is_empty() {
+            return Err(ExternalDmaMappingError::UnsupportedFlags {
+                iova,
+                gpa,
+                size,
+                flags,
+            });
+        }
+
         let mem = self.memory.memory();
         let guest_addr = GuestAddress(gpa);
         let user_addr = if mem.check_range(guest_addr, size as usize) {
@@ -3355,16 +3374,25 @@ where
             Err(p) => p,
         };
 
-        // vfio_dma_map is unsound and ought to be marked as unsafe
+        let mut vfio_flags = vfio_ioctls::DmaMapFlags::empty();
+        if flags.contains(DmaMapFlags::READ) {
+            vfio_flags |= vfio_ioctls::DmaMapFlags::READ;
+        }
+        if flags.contains(DmaMapFlags::WRITE) {
+            vfio_flags |= vfio_ioctls::DmaMapFlags::WRITE;
+        }
+
         // SAFETY: find_user_address and GuestMemoryBackend::get_slice() guarantee that
         // the returned pointer is valid for up to `size` bytes.
-        unsafe { self.vfio_ops.vfio_dma_map(iova, size as usize, user_addr) }.map_err(|e| {
-            ExternalDmaMappingError::Map {
-                iova,
-                gpa,
-                size,
-                source: e.into(),
-            }
+        unsafe {
+            self.vfio_ops
+                .vfio_dma_map_with_flags(iova, size as usize, user_addr, vfio_flags)
+        }
+        .map_err(|e| ExternalDmaMappingError::Map {
+            iova,
+            gpa,
+            size,
+            source: e.into(),
         })
     }
 
@@ -3395,6 +3423,52 @@ mod tests {
     use super::*;
     use crate::PasidCap;
     use crate::configuration::COMMAND_REG_MEMORY_SPACE_MASK;
+
+    #[test]
+    fn dma_mapping_passes_permissions_to_vfio() {
+        struct FlagsRecorder(Mutex<Vec<vfio_ioctls::DmaMapFlags>>);
+
+        impl VfioOps for FlagsRecorder {
+            unsafe fn vfio_dma_map_with_flags(
+                &self,
+                _iova: u64,
+                _size: usize,
+                _user_addr: *mut u8,
+                flags: vfio_ioctls::DmaMapFlags,
+            ) -> vfio_ioctls::Result<()> {
+                self.0.lock().unwrap().push(flags);
+                Ok(())
+            }
+        }
+
+        let ops = Arc::new(FlagsRecorder(Mutex::new(Vec::new())));
+        let memory = GuestMemory::from_ranges(&[(GuestAddress(0), 0x10000)]).unwrap();
+        let mapping = VfioDmaMapping::new(
+            Arc::clone(&ops) as Arc<dyn VfioOps>,
+            Arc::new(memory),
+            Arc::new(Mutex::new(Vec::new())),
+            false,
+        );
+        assert_matches!(
+            mapping.map_with_flags(0x1000, 0x2000, 0x1000, DmaMapFlags::empty()),
+            Err(ExternalDmaMappingError::UnsupportedFlags { .. })
+        );
+        mapping
+            .map_with_flags(0x1000, 0x2000, 0x1000, DmaMapFlags::READ)
+            .unwrap();
+        mapping
+            .map_with_flags(0x2000, 0x3000, 0x1000, DmaMapFlags::WRITE)
+            .unwrap();
+        mapping.map(0x3000, 0x4000, 0x1000).unwrap();
+        assert_eq!(
+            *ops.0.lock().unwrap(),
+            vec![
+                vfio_ioctls::DmaMapFlags::READ,
+                vfio_ioctls::DmaMapFlags::WRITE,
+                vfio_ioctls::DmaMapFlags::READ | vfio_ioctls::DmaMapFlags::WRITE,
+            ]
+        );
+    }
 
     #[test]
     fn find_alignment_scales_with_length() {
