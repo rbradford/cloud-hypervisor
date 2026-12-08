@@ -1198,6 +1198,7 @@ impl PciDevice for VirtioPciDevice {
             return None;
         }
         let initial_ready = self.is_driver_ready();
+        let status_written = offset == COMMON_CONFIG_BAR_OFFSET + 0x14 && data.len() == 1;
         match offset {
             o if o < COMMON_CONFIG_BAR_OFFSET + COMMON_CONFIG_SIZE => {
                 self.common_config
@@ -1268,7 +1269,7 @@ impl PciDevice for VirtioPciDevice {
 
         // The driver requested a reset by writing 0 to device_status. Per the
         // virtio spec this is permitted at any point in initialisation.
-        if self.is_driver_init() {
+        if status_written && self.is_driver_init() {
             if self.device_activated.swap(false, Ordering::SeqCst) {
                 let mut device = self.device.lock().unwrap();
                 device.reset();
@@ -1731,6 +1732,27 @@ mod tests {
 
         dev.read_bar(0, ISR_CONFIG_BAR_OFFSET, &mut isr);
         assert_eq!(isr[0], 0);
+    }
+
+    #[test]
+    fn bar_write_while_status_zero_does_not_reset() {
+        let mut dev = make_virtio_pci_device_with_queues(2);
+
+        dev.write_bar(0, COMMON_CONFIG_BAR_OFFSET + 0x16, &1u16.to_le_bytes());
+        dev.write_bar(0, COMMON_CONFIG_BAR_OFFSET, &1u32.to_le_bytes());
+
+        let mut qsel = [0u8; 2];
+        let mut fsel = [0u8; 4];
+        dev.read_bar(0, COMMON_CONFIG_BAR_OFFSET + 0x16, &mut qsel);
+        dev.read_bar(0, COMMON_CONFIG_BAR_OFFSET, &mut fsel);
+        assert_eq!(u16::from_le_bytes(qsel), 1);
+        assert_eq!(u32::from_le_bytes(fsel), 1);
+
+        dev.write_bar(0, COMMON_CONFIG_BAR_OFFSET + 0x14, &[0]);
+        dev.read_bar(0, COMMON_CONFIG_BAR_OFFSET + 0x16, &mut qsel);
+        dev.read_bar(0, COMMON_CONFIG_BAR_OFFSET, &mut fsel);
+        assert_eq!(u16::from_le_bytes(qsel), 0);
+        assert_eq!(u32::from_le_bytes(fsel), 0);
     }
 
     #[test]
