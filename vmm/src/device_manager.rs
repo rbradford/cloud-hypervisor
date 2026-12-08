@@ -6655,19 +6655,30 @@ impl BusDevice for DeviceManager {
                     debug!("Unexpected B0EJ write width: {}", data.len());
                     return None;
                 }
-                let mut data_array: [u8; 4] = [0, 0, 0, 0];
-                data_array.copy_from_slice(data);
-                let mut slot_bitmap = u32::from_le_bytes(data_array);
+                let slot_bitmap = u32::from_le_bytes(*data.as_array().unwrap());
+                if slot_bitmap.count_ones() != 1 {
+                    debug!("Ignoring B0EJ write with invalid slot bitmap: {slot_bitmap:#x}");
+                    return None;
+                }
 
-                while slot_bitmap > 0 {
-                    let slot_id = slot_bitmap.trailing_zeros();
-                    if let Err(e) = self.eject_device(self.selected_segment as u16, slot_id as u8) {
-                        error!(
-                            "Failed ejecting device {slot_id}: {}",
-                            flatten_error_chain_to_string(&e)
-                        );
+                let slot_id = slot_bitmap.trailing_zeros();
+                if let Err(e) = self.eject_device(self.selected_segment as u16, slot_id as u8) {
+                    match e {
+                        DeviceManagerError::MissingPciDevice
+                        | DeviceManagerError::RemovalNotAllowed(_)
+                        | DeviceManagerError::InvalidIommuRemove(_) => {
+                            debug!(
+                                "Ignoring guest request to eject device {slot_id}: {}",
+                                flatten_error_chain_to_string(&e)
+                            );
+                        }
+                        _ => {
+                            error!(
+                                "Failed ejecting device {slot_id}: {}",
+                                flatten_error_chain_to_string(&e)
+                            );
+                        }
                     }
-                    slot_bitmap &= !(1 << slot_id);
                 }
             }
             PSEG_FIELD_OFFSET => {
