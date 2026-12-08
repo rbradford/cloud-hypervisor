@@ -429,6 +429,10 @@ impl VirtioDevice for Watchdog {
 
     fn reset(&mut self) {
         self.common.reset();
+        if let Err(e) = timerfd_setup(&self.timer, 0) {
+            error!("Error clearing watchdog timer: {e}");
+        }
+        self.last_ping_time.lock().unwrap().take();
         event!("virtio-device", "reset", "id", &self.id);
     }
 
@@ -572,5 +576,45 @@ mod tests {
         assert_eq!(mem_guard.read_obj::<u8>(GuestAddress(0x4000)).unwrap(), 1);
         assert_eq!(mem_guard.read_obj::<u8>(GuestAddress(0x5000)).unwrap(), 0);
         assert!(handler.last_ping_time.lock().unwrap().is_some());
+    }
+
+    #[test]
+    fn reset_disarms_timer_and_clears_last_ping_time() {
+        let mut watchdog = Watchdog::new(
+            "test-watchdog".to_string(),
+            false,
+            EventFd::new(libc::EFD_NONBLOCK).unwrap(),
+            SeccompAction::Allow,
+            EventFd::new(libc::EFD_NONBLOCK).unwrap(),
+            None,
+        )
+        .unwrap();
+        watchdog
+            .last_ping_time
+            .lock()
+            .unwrap()
+            .replace(Instant::now());
+        timerfd_setup(&watchdog.timer, WATCHDOG_TIMER_INTERVAL).unwrap();
+
+        watchdog.reset();
+
+        assert!(watchdog.last_ping_time.lock().unwrap().is_none());
+        let mut spec = libc::itimerspec {
+            it_interval: libc::timespec {
+                tv_sec: -1,
+                tv_nsec: -1,
+            },
+            it_value: libc::timespec {
+                tv_sec: -1,
+                tv_nsec: -1,
+            },
+        };
+        // SAFETY: timer is a valid timerfd and spec points to a valid itimerspec.
+        let res = unsafe { libc::timerfd_gettime(watchdog.timer.as_raw_fd(), &mut spec) };
+        assert_eq!(res, 0);
+        assert_eq!(spec.it_value.tv_sec, 0);
+        assert_eq!(spec.it_value.tv_nsec, 0);
+        assert_eq!(spec.it_interval.tv_sec, 0);
+        assert_eq!(spec.it_interval.tv_nsec, 0);
     }
 }
