@@ -388,7 +388,7 @@ impl Ioapic {
 
         // Generate MSI message data
         let data: u32 = (u32::from(trigger_mode) << 15)
-            | (u32::from(remote_irr(entry)) << 14)
+            | (u32::from(trigger_mode) << 14)
             | (u32::from(delivery_mode) << 8)
             | u32::from(vector(entry));
 
