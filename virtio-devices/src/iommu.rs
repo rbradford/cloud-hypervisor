@@ -371,7 +371,9 @@ impl ExternalMapping {
     }
 
     fn unmap(&mut self, iova: u64, size: u64) -> result::Result<(), ExternalDmaMappingError> {
-        let end = iova + (size - 1);
+        let Some(end) = inclusive_end(iova, size) else {
+            return Ok(());
+        };
         while let Some((&base, &len)) = self.ranges.range(iova..=end).next()
             && inclusive_end(base, len).is_some_and(|last| last <= end)
         {
@@ -2499,6 +2501,15 @@ mod tests {
             *calls.lock().unwrap(),
             vec![(0, 0x2000, 0x1000), (0, 0x4000, 0x1000)]
         );
+    }
+
+    #[test]
+    fn external_unmap_skips_empty_and_overflowing_ranges() {
+        let mut backend = ExternalMapping::new(Arc::new(FailingMapping));
+        backend.ranges.insert(0x1000, 0x1000);
+        backend.unmap(0x1000, 0).unwrap();
+        backend.unmap(u64::MAX, 2).unwrap();
+        assert_eq!(backend.ranges, BTreeMap::from([(0x1000, 0x1000)]));
     }
 
     #[test]
