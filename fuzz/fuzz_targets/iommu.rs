@@ -280,6 +280,8 @@ fuzz_target!(|bytes: &[u8]| -> Corpus {
         None,
     )
     .unwrap();
+    // Random requests use endpoints below 128, so leave some of them unknown.
+    iommu.set_endpoints((0..64).chain(128..512));
 
     let _ = iommu.device_type();
     let _ = iommu.queue_max_sizes();
