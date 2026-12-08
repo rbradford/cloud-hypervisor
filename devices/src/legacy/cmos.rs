@@ -123,7 +123,12 @@ impl BusDevice for Cmos {
                         thread::sleep(Duration::from_millis(1));
                     }
                 } else {
-                    self.data[(self.index & INDEX_MASK) as usize] = data[0];
+                    let reg = (self.index & INDEX_MASK) as usize;
+                    self.data[reg] = if reg == RTC_REG_B {
+                        RTC_REG_B_24H
+                    } else {
+                        data[0]
+                    };
                 }
             }
             o => debug!("bad write offset on CMOS device: {o}"),
