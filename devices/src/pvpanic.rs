@@ -105,9 +105,9 @@ impl PvPanicDevice {
     }
 
     pub fn event_to_string(&self, event: u8) -> String {
-        if event == PVPANIC_PANICKED {
+        if (event & PVPANIC_PANICKED) != 0 {
             "panic".to_string()
-        } else if event == PVPANIC_CRASH_LOADED {
+        } else if (event & PVPANIC_CRASH_LOADED) != 0 {
             "crash_loaded".to_string()
         } else {
             "unknown_event".to_string()
@@ -242,3 +242,26 @@ impl Snapshottable for PvPanicDevice {
 
 impl Transportable for PvPanicDevice {}
 impl Migratable for PvPanicDevice {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_event_to_string_bitmasks() {
+        let dev = PvPanicDevice::new("pvpanic".to_string(), PciBdf::from(0), None).unwrap();
+
+        assert_eq!(dev.event_to_string(PVPANIC_PANICKED), "panic");
+        assert_eq!(dev.event_to_string(PVPANIC_CRASH_LOADED), "crash_loaded");
+        assert_eq!(
+            dev.event_to_string(PVPANIC_PANICKED | PVPANIC_CRASH_LOADED),
+            "panic"
+        );
+        assert_eq!(
+            dev.event_to_string(PVPANIC_CRASH_LOADED | 0x80),
+            "crash_loaded"
+        );
+        assert_eq!(dev.event_to_string(0), "unknown_event");
+        assert_eq!(dev.event_to_string(0x4), "unknown_event");
+    }
+}
