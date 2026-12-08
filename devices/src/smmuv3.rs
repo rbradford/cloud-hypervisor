@@ -666,10 +666,12 @@ impl Smmuv3 {
                 }
             }
             GBPA => {
-                self.gbpa = (val as u32) & !GBPA_UPDATE;
+                if (val as u32) & GBPA_UPDATE != 0 {
+                    self.gbpa = (val as u32) & !GBPA_UPDATE;
 
-                if self.cr0 & CR0_SMMUEN == 0 {
-                    self.configure_all_streams()?;
+                    if self.cr0 & CR0_SMMUEN == 0 {
+                        self.configure_all_streams()?;
+                    }
                 }
             }
             IRQ_CTRL => {
@@ -1661,5 +1663,18 @@ mod tests {
 
         smmuv3.write_reg(CMDQ_BASE, 0xffff_0000_1111, 8).unwrap();
         assert_eq!(smmuv3.read_reg(CMDQ_BASE, 8).unwrap(), 0xffff_0000_1111);
+    }
+
+    #[test]
+    fn test_gbpa_write_requires_update_bit() {
+        let mut smmuv3 = test_smmuv3();
+
+        smmuv3.write_reg(GBPA, u64::from(GBPA_ABORT), 4).unwrap();
+        assert_eq!(smmuv3.read_reg(GBPA, 4).unwrap(), 0);
+
+        smmuv3
+            .write_reg(GBPA, u64::from(GBPA_UPDATE | GBPA_ABORT), 4)
+            .unwrap();
+        assert_eq!(smmuv3.read_reg(GBPA, 4).unwrap(), u64::from(GBPA_ABORT));
     }
 }
