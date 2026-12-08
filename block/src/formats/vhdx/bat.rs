@@ -53,7 +53,14 @@ impl BatEntry {
             disk_spec.virtual_disk_size,
             disk_spec.chunk_ratio,
         );
-        if entry_count as usize > (bat_entry.length as usize / size_of::<BatEntry>()) {
+        let bat_bytes = entry_count
+            .checked_mul(size_of::<BatEntry>() as u64)
+            .ok_or(VhdxBatError::InvalidEntryCount)?;
+        let bat_end = bat_entry
+            .file_offset
+            .checked_add(bat_bytes)
+            .ok_or(VhdxBatError::InvalidEntryCount)?;
+        if bat_bytes > u64::from(bat_entry.length) || bat_end > disk_spec.image_size {
             return Err(VhdxBatError::InvalidEntryCount);
         }
 
@@ -94,5 +101,36 @@ impl BatEntry {
                 .map_err(VhdxBatError::WriteBat)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use vmm_sys_util::tempfile::TempFile;
+    use zerocopy::FromBytes;
+
+    use super::*;
+
+    #[test]
+    fn collect_bat_rejects_entries_beyond_image_size() {
+        let file = TempFile::new().unwrap().into_file();
+        file.set_len(4096).unwrap();
+        let aligned = AlignedFile::new(file, false);
+        let spec = DiskSpec {
+            image_size: 4096,
+            block_size: 1 << 20,
+            virtual_disk_size: 64 << 40,
+            chunk_ratio: 1 << 23,
+            ..Default::default()
+        };
+        let mut raw = [0u8; size_of::<RegionTableEntry>()];
+        raw[16..24].copy_from_slice(&(1u64 << 20).to_le_bytes());
+        raw[24..28].copy_from_slice(&u32::MAX.to_le_bytes());
+        let bat_region = RegionTableEntry::read_from_bytes(&raw).unwrap();
+
+        assert!(matches!(
+            BatEntry::collect_bat_entries(&aligned, &spec, &bat_region),
+            Err(VhdxBatError::InvalidEntryCount)
+        ));
     }
 }

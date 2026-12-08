@@ -22,6 +22,7 @@ const METADATA_FLAGS_IS_REQUIRED: u32 = 0x04;
 pub(super) const BLOCK_SIZE_MIN: u32 = 1 << 20; // 1 MiB
 const BLOCK_SIZE_MAX: u32 = 256 << 20; // 256 MiB
 const MAX_SECTORS_PER_BLOCK: u64 = 1 << 23;
+const VIRTUAL_DISK_SIZE_MAX: u64 = 64 << 40; // 64 TiB
 
 const BLOCK_HAS_PARENT: u32 = 0x02; // Has a parent or a backing file
 
@@ -198,10 +199,7 @@ impl DiskSpec {
         if metadata_presence != METADATA_ALL_PRESENT {
             return Err(VhdxMetadataError::MissingMetadata);
         }
-        // Make sure virtual disk size is not zero
-        if (metadata_presence & METADATA_VIRTUAL_DISK_SIZE_PRESENT != 0)
-            && disk_spec.virtual_disk_size == 0
-        {
+        if disk_spec.virtual_disk_size == 0 || disk_spec.virtual_disk_size > VIRTUAL_DISK_SIZE_MAX {
             return Err(VhdxMetadataError::InvalidDiskSize(
                 disk_spec.virtual_disk_size,
             ));
@@ -317,5 +315,60 @@ impl MetadataTableEntry {
         }
 
         Ok(metadata_table_entry)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs::OpenOptions;
+
+    use super::*;
+    use crate::formats::vhdx::header::{REGION_TABLE_1_START, RegionInfo, VhdxHeader};
+    use crate::formats::vhdx::test_util::create_dynamic_vhdx;
+
+    #[test]
+    fn virtual_disk_size_is_checked() {
+        let tf = create_dynamic_vhdx(16, None);
+        let file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(tf.as_path())
+            .unwrap();
+        let aligned = AlignedFile::new(file, false);
+        let header = VhdxHeader::new(&aligned).unwrap();
+        let region = RegionInfo::new(&aligned, REGION_TABLE_1_START, header.region_entry_count())
+            .unwrap()
+            .mdr_entry;
+
+        let mut table = [0u8; METADATA_TABLE_MAX_SIZE];
+        aligned
+            .read_exact_at(&mut table, region.file_offset)
+            .unwrap();
+        let hdr = MetadataTableHeader::new(&table[..size_of::<MetadataTableHeader>()]).unwrap();
+        let size_offset = (0..hdr.entry_count as usize)
+            .map(|i| {
+                let pos = size_of::<MetadataTableHeader>() + i * size_of::<MetadataTableEntry>();
+                MetadataTableEntry::new(&table[pos..pos + size_of::<MetadataTableEntry>()]).unwrap()
+            })
+            .find(|e| e.item_id == METADATA_VIRTUAL_DISK_SIZE)
+            .map(|e| region.file_offset + u64::from(e.offset))
+            .unwrap();
+
+        for size in [0, VIRTUAL_DISK_SIZE_MAX + 512, u64::MAX] {
+            aligned
+                .write_all_at(&size.to_le_bytes(), size_offset)
+                .unwrap();
+            assert!(matches!(
+                DiskSpec::new(&aligned, &region),
+                Err(VhdxMetadataError::InvalidDiskSize(_))
+            ));
+        }
+        aligned
+            .write_all_at(&VIRTUAL_DISK_SIZE_MAX.to_le_bytes(), size_offset)
+            .unwrap();
+        assert_eq!(
+            DiskSpec::new(&aligned, &region).unwrap().virtual_disk_size,
+            VIRTUAL_DISK_SIZE_MAX
+        );
     }
 }
