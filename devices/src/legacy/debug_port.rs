@@ -7,7 +7,7 @@ use std::fmt;
 use std::sync::{Arc, Barrier};
 use std::time::Instant;
 
-use log::{error, warn};
+use log::warn;
 use vm_device::BusDevice;
 
 /// Debug I/O port, see:
@@ -63,8 +63,8 @@ impl DebugPort {
 }
 
 impl BusDevice for DebugPort {
-    fn read(&mut self, _base: u64, _offset: u64, _data: &mut [u8]) {
-        error!("Invalid read to debug port");
+    fn read(&mut self, _base: u64, _offset: u64, data: &mut [u8]) {
+        data.fill(0xff);
     }
 
     fn write(&mut self, _base: u64, _offset: u64, data: &[u8]) -> Option<Arc<Barrier>> {
