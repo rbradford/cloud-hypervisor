@@ -252,8 +252,8 @@ fn complete_request(regs: &mut [u32; TPM_CRB_R_MAX], success: bool) {
     }
 }
 
-fn response_size(response: &[u8]) -> Option<usize> {
-    let size = response.get(2..6)?.as_array()?;
+fn tpm_msg_size(msg: &[u8]) -> Option<usize> {
+    let size = msg.get(2..6)?.as_array()?;
     Some(u32::from_be_bytes(*size) as usize)
 }
 
@@ -273,7 +273,6 @@ fn data_buffer_range(offset: u32, len: usize, buffer_len: usize) -> Option<Range
 pub struct TpmState {
     regs: Vec<u32>,
     data_buff: Vec<u8>,
-    data_buff_len: usize,
 }
 
 pub struct Tpm {
@@ -282,7 +281,6 @@ pub struct Tpm {
     regs: [u32; TPM_CRB_R_MAX],
     backend_buff_size: usize,
     data_buff: [u8; TPM_CRB_BUFFER_MAX],
-    data_buff_len: usize,
     /// While a command runs: how much of its response is in `data_buff`.
     response_len: Option<usize>,
 }
@@ -296,7 +294,6 @@ impl Tpm {
             regs: [0; TPM_CRB_R_MAX],
             backend_buff_size: TPM_CRB_BUFFER_MAX,
             data_buff: [0; TPM_CRB_BUFFER_MAX],
-            data_buff_len: 0,
             response_len: None,
         };
         tpm.reset()?;
@@ -310,20 +307,15 @@ impl Tpm {
         TpmState {
             regs: self.regs.to_vec(),
             data_buff: self.data_buff.to_vec(),
-            data_buff_len: self.data_buff_len,
         }
     }
 
     fn set_state(&mut self, state: &TpmState) -> Result<()> {
-        if state.regs.len() != self.regs.len()
-            || state.data_buff.len() != self.data_buff.len()
-            || state.data_buff_len > self.data_buff.len()
-        {
+        if state.regs.len() != self.regs.len() || state.data_buff.len() != self.data_buff.len() {
             return Err(Error::InvalidState);
         }
         self.regs.copy_from_slice(&state.regs);
         self.data_buff.copy_from_slice(&state.data_buff);
-        self.data_buff_len = state.data_buff_len;
         Ok(())
     }
 
@@ -360,7 +352,7 @@ impl Tpm {
                 return;
             }
         };
-        match response_size(&self.data_buff[..len]) {
+        match tpm_msg_size(&self.data_buff[..len]) {
             Some(size) if len >= size.min(self.data_buff.len()) => {
                 self.response_len = None;
                 self.request_completed(size >= TPM_RESP_HDR_SIZE);
@@ -505,14 +497,7 @@ impl BusDevice for Tpm {
         let write_len = data.len();
 
         if let Some(range) = data_buffer_range(offset, write_len, self.data_buff.len()) {
-            let start = range.start;
-            if start == 0 {
-                // If filling data_buff at index 0, reset length to 0
-                self.data_buff_len = 0;
-                self.data_buff.fill(0);
-            }
-            self.data_buff[range].clone_from_slice(data);
-            self.data_buff_len += data.len();
+            self.data_buff[range].copy_from_slice(data);
         } else {
             if offset == CRB_CTRL_RSP_ADDR && write_len <= 8 {
                 return None;
@@ -575,12 +560,18 @@ impl BusDevice for Tpm {
                     {
                         self.regs[CRB_CTRL_START as usize] |= CRB_START_INVOKE;
 
-                        let len = cmp::min(self.data_buff_len, TPM_CRB_BUFFER_MAX);
-                        match self.emulator.send_request(&self.data_buff[..len]) {
-                            Ok(()) => self.response_len = Some(0),
-                            Err(e) => {
-                                error!("Failed to send TPM command: {e}");
-                                self.request_completed(false);
+                        let len = tpm_msg_size(&self.data_buff).unwrap_or(0);
+                        if len < TPM_RESP_HDR_SIZE {
+                            error!("Invalid TPM command size: {len}");
+                            self.request_completed(false);
+                        } else {
+                            let len = cmp::min(len, self.backend_buff_size);
+                            match self.emulator.send_request(&self.data_buff[..len]) {
+                                Ok(()) => self.response_len = Some(0),
+                                Err(e) => {
+                                    error!("Failed to send TPM command: {e}");
+                                    self.request_completed(false);
+                                }
                             }
                         }
                     }
@@ -675,12 +666,32 @@ mod tests {
     use super::*;
 
     #[test]
-    fn test_response_size() {
-        assert_eq!(response_size(&[0x80, 0x01, 0x00, 0x00]), None);
+    fn test_tpm_msg_size() {
+        assert_eq!(tpm_msg_size(&[0x80, 0x01, 0x00, 0x00]), None);
         assert_eq!(
-            response_size(&[0x80, 0x01, 0x00, 0x00, 0x00, 0x0a, 0x00]),
+            tpm_msg_size(&[0x80, 0x01, 0x00, 0x00, 0x00, 0x0a, 0x00]),
             Some(10)
         );
+    }
+
+    #[test]
+    fn test_tpm_state_ignores_legacy_data_buff_len() {
+        #[derive(Serialize)]
+        struct LegacyTpmState {
+            regs: Vec<u32>,
+            data_buff: Vec<u8>,
+            data_buff_len: usize,
+        }
+
+        let snap = Snapshot::new_from_state(&LegacyTpmState {
+            regs: vec![0],
+            data_buff: vec![1, 2],
+            data_buff_len: 2,
+        })
+        .unwrap();
+        let state: TpmState = snap.to_state().unwrap();
+        assert_eq!(state.regs, vec![0]);
+        assert_eq!(state.data_buff, vec![1, 2]);
     }
 
     #[test]
