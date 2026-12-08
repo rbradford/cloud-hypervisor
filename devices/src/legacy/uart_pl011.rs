@@ -305,6 +305,7 @@ impl Pl011 {
                         .map_err(Error::WriteAllFailure)?;
                     out.flush().map_err(Error::FlushFailure)?;
                 }
+                self.trigger_interrupt().map_err(Error::InterruptFailure)?;
             }
             UARTRSR_UARTECR => {
                 self.rsr = 0;
@@ -403,7 +404,10 @@ impl Pl011 {
     }
 
     fn trigger_interrupt(&mut self) -> io::Result<()> {
-        self.irq.trigger(0)
+        if (self.int_level & self.int_enabled) != 0 {
+            self.irq.trigger(0)?;
+        }
+        Ok(())
     }
 }
 
@@ -606,6 +610,7 @@ mod tests {
         // counter doesn't change (for 0 it blocks)
         intr_evt.write(1).unwrap();
         pl011.write(0, UARTLCR_H << 2, &PL011_LCR_FEN.to_le_bytes());
+        pl011.write(0, UARTIMSC << 2, &PL011_INT_RX.to_le_bytes());
         pl011.queue_input_bytes(b"abc").unwrap();
 
         assert_eq!(intr_evt.read().unwrap(), 2);
@@ -699,5 +704,40 @@ mod tests {
 
         pl011.write(0, UARTIBRD << 2, &0u32.to_le_bytes());
         assert_eq!(pl011.pl011_get_baudrate(), 0);
+    }
+
+    #[test]
+    fn pl011_interrupt_masking_and_tx() {
+        let intr_evt = EventFd::new(EFD_NONBLOCK).unwrap();
+        let mut pl011 = Pl011::new(
+            String::from(SERIAL_NAME),
+            Arc::new(TestInterrupt::new(intr_evt.try_clone().unwrap())),
+            None,
+            Instant::now(),
+            None,
+        );
+
+        pl011.queue_input_bytes(b"a").unwrap();
+        assert_eq!(
+            intr_evt.read().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+
+        pl011.write(0, UARTIMSC << 2, &PL011_INT_RX.to_le_bytes());
+        assert_eq!(intr_evt.read().unwrap(), 1);
+
+        pl011.write(0, UARTICR << 2, &PL011_INT_RX.to_le_bytes());
+        assert_eq!(
+            intr_evt.read().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+
+        pl011.write(0, UARTIMSC << 2, &PL011_INT_TX.to_le_bytes());
+        assert_eq!(
+            intr_evt.read().unwrap_err().kind(),
+            io::ErrorKind::WouldBlock
+        );
+        pl011.write(0, UARTDR, b"x");
+        assert_eq!(intr_evt.read().unwrap(), 1);
     }
 }
