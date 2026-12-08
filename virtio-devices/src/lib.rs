@@ -81,6 +81,7 @@ const VIRTIO_F_IN_ORDER: u32 = 35;
 const VIRTIO_F_ORDER_PLATFORM: u32 = 36;
 #[expect(dead_code)]
 const VIRTIO_F_SR_IOV: u32 = 37;
+#[expect(dead_code)]
 const VIRTIO_F_NOTIFICATION_DATA: u32 = 38;
 
 #[derive(Error, Debug)]
