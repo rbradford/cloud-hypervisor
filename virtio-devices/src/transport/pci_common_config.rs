@@ -17,7 +17,7 @@ use vm_migration::{MigratableError, Pausable, Snapshot, Snapshottable};
 use vm_virtio::AccessType;
 
 use super::pci_device::VIRTQ_MSI_NO_VECTOR;
-use crate::{DEVICE_FEATURES_OK, VirtioDevice};
+use crate::{DEVICE_FEATURES_OK, VIRTIO_F_ACCESS_PLATFORM, VIRTIO_F_VERSION_1, VirtioDevice};
 
 pub const VIRTIO_PCI_COMMON_CONFIG_ID: &str = "virtio_pci_common_config";
 
@@ -144,6 +144,7 @@ pub struct VirtioPciCommonConfig {
     /// Last written driver features. A write replaces only the selected
     /// 32-bit half.
     pub driver_features: u64,
+    driver_features_invalid: bool,
     pub queue_select: u16,
     pub msix_config: Arc<AtomicU16>,
     pub msix_queues: Arc<Mutex<Vec<u16>>>,
@@ -159,6 +160,7 @@ impl VirtioPciCommonConfig {
             device_feature_select: state.device_feature_select,
             driver_feature_select: state.driver_feature_select,
             driver_features: state.driver_features,
+            driver_features_invalid: false,
             queue_select: state.queue_select,
             msix_config: Arc::new(AtomicU16::new(state.msix_config)),
             msix_queues: Arc::new(Mutex::new(state.msix_queues)),
@@ -198,6 +200,7 @@ impl VirtioPciCommonConfig {
         self.device_feature_select = 0;
         self.driver_feature_select = 0;
         self.driver_features = 0;
+        self.driver_features_invalid = false;
         self.device.lock().unwrap().ack_features(0);
         self.queue_select = 0;
         self.msix_config
@@ -271,11 +274,37 @@ impl VirtioPciCommonConfig {
     fn write_common_config_byte(&mut self, offset: u64, value: u8) {
         debug!("write_common_config_byte: offset 0x{offset:x}");
         match offset {
-            0x14 => self.driver_status.store(value, Ordering::Release),
+            0x14 => self.write_device_status(value),
             _ => {
                 debug!("invalid virtio config byte write: 0x{offset:x}");
             }
         }
+    }
+
+    fn write_device_status(&mut self, mut value: u8) {
+        let features_ok = DEVICE_FEATURES_OK as u8;
+        let old = self.driver_status.load(Ordering::Acquire);
+        if value & features_ok != 0 && old & features_ok == 0 && !self.features_valid() {
+            debug!(
+                "Rejecting FEATURES_OK for driver features {:#x}",
+                self.driver_features
+            );
+            value &= !features_ok;
+        }
+        self.driver_status.store(value, Ordering::Release);
+    }
+
+    fn features_valid(&self) -> bool {
+        if self.driver_features_invalid {
+            return false;
+        }
+        let offered = self.device.lock().unwrap().features();
+        let version_1 = 1u64 << VIRTIO_F_VERSION_1;
+        let access_platform = 1u64 << VIRTIO_F_ACCESS_PLATFORM;
+
+        self.driver_features & !offered == 0
+            && self.driver_features & version_1 != 0
+            && (offered & access_platform == 0 || self.driver_features & access_platform != 0)
     }
 
     fn read_common_config_word(&self, offset: u64, queues: &[Queue]) -> u16 {
@@ -432,6 +461,7 @@ impl VirtioPciCommonConfig {
                         .unwrap()
                         .ack_features(self.driver_features);
                 } else if value != 0 {
+                    self.driver_features_invalid = true;
                     debug!(
                         "Ignoring driver features above bit 63: select {}, value 0x{value:x}",
                         self.driver_feature_select
@@ -545,6 +575,7 @@ mod tests {
             device_feature_select: 0x0,
             driver_feature_select: 0x0,
             driver_features: 0,
+            driver_features_invalid: false,
             queue_select: 0xff,
             msix_config: Arc::new(AtomicU16::new(0)),
             msix_queues: Arc::new(Mutex::new(vec![0; 3])),
@@ -599,6 +630,7 @@ mod tests {
             device_feature_select: 0,
             driver_feature_select: 0,
             driver_features: 0,
+            driver_features_invalid: false,
             queue_select: 0,
             msix_config: Arc::new(AtomicU16::new(0)),
             msix_queues: Arc::new(Mutex::new(vec![0; 1])),
@@ -633,6 +665,7 @@ mod tests {
             device_feature_select: 1,
             driver_feature_select: 1,
             driver_features: 0,
+            driver_features_invalid: false,
             queue_select: 7,
             msix_config: Arc::new(AtomicU16::new(3)),
             msix_queues: Arc::new(Mutex::new(vec![1, 2, 3])),
@@ -669,6 +702,7 @@ mod tests {
             device_feature_select: 0,
             driver_feature_select: 0,
             driver_features: 0,
+            driver_features_invalid: false,
             queue_select: 0,
             msix_config: Arc::new(AtomicU16::new(0)),
             msix_queues: Arc::new(Mutex::new(vec![0; 1])),
@@ -776,7 +810,10 @@ mod tests {
         );
     }
 
-    struct FeatureDevice(u64);
+    struct FeatureDevice {
+        offered: u64,
+        acked: u64,
+    }
 
     impl VirtioDevice for FeatureDevice {
         fn device_type(&self) -> u32 {
@@ -788,14 +825,20 @@ mod tests {
         fn activate(&mut self, _context: ActivationContext) -> ActivateResult {
             Ok(())
         }
+        fn features(&self) -> u64 {
+            self.offered
+        }
         fn ack_features(&mut self, value: u64) {
-            self.0 = value;
+            self.acked = value;
         }
     }
 
     #[test]
     fn driver_feature_writes_replace_earlier_values() {
-        let device = Arc::new(Mutex::new(FeatureDevice(0)));
+        let device = Arc::new(Mutex::new(FeatureDevice {
+            offered: u64::MAX,
+            acked: 0,
+        }));
         let mut regs = make_regs(0);
         regs.device = Arc::clone(&device) as Arc<Mutex<dyn VirtioDevice>>;
         let mut queues = vec![Queue::new(QUEUE_SIZE).unwrap()];
@@ -808,19 +851,23 @@ mod tests {
         regs.write(0x0c, &1u32.to_le_bytes(), &mut queues);
         regs.write(0x08, &0u32.to_le_bytes(), &mut queues);
         regs.write(0x0c, &0b10u32.to_le_bytes(), &mut queues);
-        assert_eq!(device.lock().unwrap().0, (1 << 32) | 0b10);
+        assert_eq!(device.lock().unwrap().acked, (1 << 32) | 0b10);
 
         // After a reset, the next negotiation starts from no features, as
         // OpenBSD's vio needs when it negotiates again without TSO.
         regs.reset();
-        assert_eq!(device.lock().unwrap().0, 0);
+        assert_eq!(device.lock().unwrap().acked, 0);
         regs.write(0x0c, &0b100u32.to_le_bytes(), &mut queues);
-        assert_eq!(device.lock().unwrap().0, 0b100);
+        assert_eq!(device.lock().unwrap().acked, 0b100);
     }
 
     #[test]
     fn driver_features_are_fixed_after_negotiation() {
-        let device = Arc::new(Mutex::new(FeatureDevice(0)));
+        let version_1 = 1u64 << VIRTIO_F_VERSION_1;
+        let device = Arc::new(Mutex::new(FeatureDevice {
+            offered: version_1 | 0b11,
+            acked: 0,
+        }));
         let mut regs = make_regs(0);
         regs.device = Arc::clone(&device) as Arc<Mutex<dyn VirtioDevice>>;
         let mut queues = vec![Queue::new(QUEUE_SIZE).unwrap()];
@@ -828,13 +875,57 @@ mod tests {
 
         regs.write(0x14, &[status], &mut queues);
         regs.write(0x0c, &1u32.to_le_bytes(), &mut queues);
+        regs.write(0x08, &1u32.to_le_bytes(), &mut queues);
+        regs.write(0x0c, &1u32.to_le_bytes(), &mut queues);
+        regs.write(0x08, &0u32.to_le_bytes(), &mut queues);
         regs.write(0x14, &[status | DEVICE_FEATURES_OK as u8], &mut queues);
         regs.write(0x0c, &2u32.to_le_bytes(), &mut queues);
-        assert_eq!(device.lock().unwrap().0, 1);
+        assert_eq!(device.lock().unwrap().acked, version_1 | 1);
 
         regs.write(0x1c, &1u16.to_le_bytes(), &mut queues);
         regs.write(0x14, &[status], &mut queues);
         regs.write(0x0c, &2u32.to_le_bytes(), &mut queues);
-        assert_eq!(device.lock().unwrap().0, 1);
+        assert_eq!(device.lock().unwrap().acked, version_1 | 1);
+    }
+
+    #[test]
+    fn features_ok_validates_negotiated_features() {
+        let version_1 = 1u64 << VIRTIO_F_VERSION_1;
+        let access_platform = 1u64 << VIRTIO_F_ACCESS_PLATFORM;
+        let status = (DEVICE_ACKNOWLEDGE | DEVICE_DRIVER) as u8;
+        let fok = DEVICE_FEATURES_OK as u8;
+
+        for (offered, driver, high_word, accepted) in [
+            (version_1, 0, 0u32, false),
+            (version_1, version_1 | 1, 0, false),
+            (version_1, version_1, 1, false),
+            (version_1 | access_platform, version_1, 0, false),
+            (version_1, version_1, 0, true),
+            (
+                version_1 | access_platform,
+                version_1 | access_platform,
+                0,
+                true,
+            ),
+        ] {
+            let device = Arc::new(Mutex::new(FeatureDevice { offered, acked: 0 }));
+            let mut regs = make_regs(0);
+            regs.device = device;
+            let mut queues = vec![Queue::new(QUEUE_SIZE).unwrap()];
+
+            regs.write(0x08, &0u32.to_le_bytes(), &mut queues);
+            regs.write(0x0c, &(driver as u32).to_le_bytes(), &mut queues);
+            regs.write(0x08, &1u32.to_le_bytes(), &mut queues);
+            regs.write(0x0c, &((driver >> 32) as u32).to_le_bytes(), &mut queues);
+            if high_word != 0 {
+                regs.write(0x08, &2u32.to_le_bytes(), &mut queues);
+                regs.write(0x0c, &high_word.to_le_bytes(), &mut queues);
+            }
+            regs.write(0x14, &[status | fok], &mut queues);
+
+            let mut read_back = [0];
+            regs.read(0x14, &mut read_back, &queues);
+            assert_eq!(read_back[0] & fok != 0, accepted);
+        }
     }
 }
