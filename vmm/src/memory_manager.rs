@@ -3897,16 +3897,6 @@ impl Aml for MemoryManager {
                     ),
                     &aml::Field::new(
                         "MHPR".into(),
-                        aml::FieldAccessType::DWord,
-                        aml::FieldLockRule::NoLock,
-                        aml::FieldUpdateRule::Preserve,
-                        vec![
-                            aml::FieldEntry::Reserved(128),
-                            aml::FieldEntry::Named(*b"MHPX", 32), // PXM
-                        ],
-                    ),
-                    &aml::Field::new(
-                        "MHPR".into(),
                         aml::FieldAccessType::Byte,
                         aml::FieldLockRule::NoLock,
                         aml::FieldUpdateRule::WriteAsZeroes,
