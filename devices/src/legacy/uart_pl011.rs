@@ -3,7 +3,9 @@
 
 //! ARM PrimeCell UART(PL011)
 //!
-//! This module implements an ARM PrimeCell UART(PL011).
+//! This module implements an ARM PrimeCell UART(PL011). UARTCR loopback
+//! (`LBE`) is emulated while modem control lines (DTR, RTS, CTS, DSR,
+//! DCD and RI) are not implemented.
 
 use std::collections::VecDeque;
 use std::sync::{Arc, Barrier};
@@ -47,6 +49,7 @@ const PL011_INT_TX: u32 = 0x20;
 const PL011_INT_RX: u32 = 0x10;
 
 const PL011_LCR_FEN: u32 = 0x10;
+const PL011_CR_LBE: u32 = 1 << 7;
 
 const PL011_FLAG_RXFF: u32 = 0x40;
 const PL011_FLAG_RXFE: u32 = 0x10;
@@ -242,12 +245,14 @@ impl Pl011 {
         self.rx_capacity().saturating_sub(self.read_fifo.len())
     }
 
-    /// Queues raw bytes for the guest to read and signals the interrupt. Bytes beyond
-    /// `fifo_free_space()` are dropped.
-    pub fn queue_input_bytes(&mut self, c: &[u8]) -> errno::Result<()> {
+    fn is_loopback(&self) -> bool {
+        (self.cr & PL011_CR_LBE) != 0
+    }
+
+    fn enqueue_rx_bytes(&mut self, c: &[u8]) -> bool {
         let c = &c[..c.len().min(self.fifo_free_space())];
         if c.is_empty() {
-            return Ok(());
+            return false;
         }
         self.read_fifo.extend(c);
         self.read_count += c.len() as u32;
@@ -259,6 +264,16 @@ impl Pl011 {
 
         if self.read_count >= self.read_trigger {
             self.int_level |= PL011_INT_RX;
+            return true;
+        }
+
+        false
+    }
+
+    /// Queues raw bytes for the guest to read and signals the interrupt. Bytes beyond
+    /// `fifo_free_space()` are dropped.
+    pub fn queue_input_bytes(&mut self, c: &[u8]) -> errno::Result<()> {
+        if !self.is_loopback() && self.enqueue_rx_bytes(c) {
             self.trigger_interrupt()?;
         }
 
@@ -300,9 +315,11 @@ impl Pl011 {
         match offset >> 2 {
             UARTDR => {
                 self.int_level |= PL011_INT_TX;
-                if let Some(out) = self.out.as_mut() {
-                    out.write_all(&[val.to_le_bytes()[0]])
-                        .map_err(Error::WriteAllFailure)?;
+                let byte = val.to_le_bytes()[0];
+                if self.is_loopback() {
+                    self.enqueue_rx_bytes(&[byte]);
+                } else if let Some(out) = self.out.as_mut() {
+                    out.write_all(&[byte]).map_err(Error::WriteAllFailure)?;
                     out.flush().map_err(Error::FlushFailure)?;
                 }
                 self.trigger_interrupt().map_err(Error::InterruptFailure)?;
@@ -739,5 +756,29 @@ mod tests {
         );
         pl011.write(0, UARTDR, b"x");
         assert_eq!(intr_evt.read().unwrap(), 1);
+    }
+
+    #[test]
+    fn pl011_loopback() {
+        let intr_evt = EventFd::new(EFD_NONBLOCK).unwrap();
+        let pl011_out = SharedBuffer::new();
+        let mut pl011 = Pl011::new(
+            String::from(SERIAL_NAME),
+            Arc::new(TestInterrupt::new(intr_evt)),
+            Some(Box::new(pl011_out.clone())),
+            Instant::now(),
+            None,
+        );
+
+        pl011.write(0, UARTCR << 2, &(0x300 | PL011_CR_LBE).to_le_bytes());
+        pl011.queue_input_bytes(b"h").unwrap();
+        assert_eq!(pl011.fifo_free_space(), 1);
+
+        pl011.write(0, UARTDR, b"z");
+        assert!(pl011_out.buf.lock().unwrap().is_empty());
+
+        let mut data = [0u8];
+        pl011.read(0, UARTDR, &mut data);
+        assert_eq!(data[0], b'z');
     }
 }
