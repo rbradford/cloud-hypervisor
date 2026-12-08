@@ -423,9 +423,9 @@ impl Request {
         guest_memory: &GuestMemory,
         mapping: &Arc<IommuMapping>,
         ext_mapping: &mut ExternalMappings,
-        msi_iova_space: (u64, u64),
         reserved_regions: &[(u64, u64)],
         input_range: Option<(u64, u64)>,
+        acked_features: u64,
     ) -> result::Result<usize, Error>
     where
         M: Deref,
@@ -464,7 +464,7 @@ impl Request {
             return Err(Error::InvalidRequest);
         };
 
-        let (msi_iova_start, msi_iova_end) = msi_iova_space;
+        let (msi_iova_start, msi_iova_end) = mapping.msi_iova_space;
 
         // Create the reply
         let mut reply: Vec<u8> = Vec::new();
@@ -499,6 +499,13 @@ impl Request {
 
                     if req.reserved.iter().any(|&b| b != 0)
                         || (req.flags & !VIRTIO_IOMMU_ATTACH_F_BYPASS) != 0
+                    {
+                        return Err(Error::InvalidAttachRequest);
+                    }
+
+                    // Bypass domains need VIRTIO_IOMMU_F_BYPASS_CONFIG.
+                    if req.flags & VIRTIO_IOMMU_ATTACH_F_BYPASS != 0
+                        && acked_features & (1u64 << VIRTIO_IOMMU_F_BYPASS_CONFIG) == 0
                     {
                         return Err(Error::InvalidAttachRequest);
                     }
@@ -558,6 +565,13 @@ impl Request {
                     debug!("Map request 0x{req:x?}");
 
                     if (req.flags & !VIRTIO_IOMMU_MAP_F_MASK) != 0 {
+                        return Err(Error::InvalidMapRequest);
+                    }
+
+                    // MMIO mappings need VIRTIO_IOMMU_F_MMIO.
+                    if req.flags & VIRTIO_IOMMU_MAP_F_MMIO != 0
+                        && acked_features & (1u64 << VIRTIO_IOMMU_F_MMIO) == 0
+                    {
                         return Err(Error::InvalidMapRequest);
                     }
 
@@ -698,9 +712,9 @@ struct IommuEpollHandler {
     pause_evt: EventFd,
     mapping: Arc<IommuMapping>,
     ext_mapping: Arc<Mutex<ExternalMappings>>,
-    msi_iova_space: (u64, u64),
     reserved_regions: Vec<(u64, u64)>,
     input_range: Option<(u64, u64)>,
+    acked_features: u64,
 }
 
 impl IommuEpollHandler {
@@ -716,9 +730,9 @@ impl IommuEpollHandler {
                 &self.mem,
                 &self.mapping,
                 &mut self.ext_mapping.lock().unwrap(),
-                self.msi_iova_space,
                 &self.reserved_regions,
                 self.input_range,
+                self.acked_features,
             ) {
                 Ok(len) => len as u32,
                 Err(e) => {
@@ -1351,7 +1365,6 @@ pub struct Iommu {
     ext_mapping: Arc<Mutex<ExternalMappings>>,
     seccomp_action: SeccompAction,
     exit_evt: EventFd,
-    msi_iova_space: (u64, u64),
     reserved_regions: Vec<(u64, u64)>,
     input_range: Option<(u64, u64)>,
 }
@@ -1505,7 +1518,6 @@ impl Iommu {
                 ext_mapping: Arc::new(Mutex::new(BTreeMap::new())),
                 seccomp_action,
                 exit_evt,
-                msi_iova_space,
                 reserved_regions,
                 input_range,
             },
@@ -1667,9 +1679,9 @@ impl VirtioDevice for Iommu {
             pause_evt,
             mapping: Arc::clone(&self.mapping),
             ext_mapping: Arc::clone(&self.ext_mapping),
-            msi_iova_space: self.msi_iova_space,
             reserved_regions: self.reserved_regions.clone(),
             input_range: self.input_range,
+            acked_features: self.common.acked_features,
         };
 
         self.common.spawn_worker(
@@ -1943,6 +1955,19 @@ mod tests {
         ext_mapping: &mut ExternalMappings,
         dma_memory: Option<&GuestMemory>,
     ) -> (Result<usize, Error>, u8) {
+        let features =
+            (1u64 << super::VIRTIO_IOMMU_F_MMIO) | (1u64 << super::VIRTIO_IOMMU_F_BYPASS_CONFIG);
+        process_request_with_features(type_, body, mapping, ext_mapping, dma_memory, features)
+    }
+
+    fn process_request_with_features<T: FromBytes + IntoBytes + Immutable + Copy + Send + Sync>(
+        type_: u8,
+        body: T,
+        mapping: &Arc<IommuMapping>,
+        ext_mapping: &mut ExternalMappings,
+        dma_memory: Option<&GuestMemory>,
+        acked_features: u64,
+    ) -> (Result<usize, Error>, u8) {
         let guest_memory = GuestMemory::from_ranges(&[(GuestAddress(0), 0x10000)]).unwrap();
         let mem = guest_memory.memory();
         let vq = VirtQueue::new(GuestAddress(0x1000), &*mem, 2);
@@ -1973,9 +1998,9 @@ mod tests {
             dma_memory.unwrap_or(&guest_memory),
             mapping,
             ext_mapping,
-            (0, 0),
             &[],
             None,
+            acked_features,
         );
         (result, mem.read_obj(tail_addr).unwrap())
     }
@@ -2301,6 +2326,56 @@ mod tests {
             mapping.domains.read().unwrap().keys().collect::<Vec<_>>(),
             vec![&0]
         );
+    }
+
+    #[test]
+    fn flags_need_negotiated_features() {
+        let mapping = Arc::new(iommu_mapping(&[]));
+        let map = VirtioIommuReqMap {
+            domain: 0,
+            virt_start: 0x1000,
+            virt_end: 0x1fff,
+            phys_start: 0x4000,
+            flags: super::VIRTIO_IOMMU_MAP_F_READ | super::VIRTIO_IOMMU_MAP_F_MMIO,
+        };
+        let attach = VirtioIommuReqAttach {
+            domain: 1,
+            endpoint: 7,
+            flags: super::VIRTIO_IOMMU_ATTACH_F_BYPASS,
+            ..Default::default()
+        };
+
+        let (_, status) = process_request_with_features(
+            VIRTIO_IOMMU_T_MAP,
+            map,
+            &mapping,
+            &mut BTreeMap::new(),
+            None,
+            0,
+        );
+        assert_eq!(status, VIRTIO_IOMMU_S_INVAL);
+        let (_, status) = process_request_with_features(
+            VIRTIO_IOMMU_T_ATTACH,
+            attach,
+            &mapping,
+            &mut BTreeMap::new(),
+            None,
+            0,
+        );
+        assert_eq!(status, VIRTIO_IOMMU_S_INVAL);
+        assert!(remaining_iovas(&mapping).is_empty());
+        assert_eq!(mapping.endpoints.read().unwrap().get(&7), None);
+
+        let (_, status) = process_request(VIRTIO_IOMMU_T_MAP, map, &mapping, &mut BTreeMap::new());
+        assert_eq!(status, VIRTIO_IOMMU_S_OK);
+        let (_, status) = process_request(
+            VIRTIO_IOMMU_T_ATTACH,
+            attach,
+            &mapping,
+            &mut BTreeMap::new(),
+        );
+        assert_eq!(status, VIRTIO_IOMMU_S_OK);
+        assert_eq!(mapping.endpoints.read().unwrap().get(&7), Some(&1));
     }
 
     #[test]
