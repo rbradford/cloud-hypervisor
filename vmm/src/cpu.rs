@@ -3494,7 +3494,7 @@ impl BusDevice for AcpiCpuHotplugController {
         match offset {
             Self::CPU_SELECTION_OFFSET => {
                 if data.len() != size_of::<u32>() {
-                    warn!(
+                    debug!(
                         "Invalid sized read of CPU selection register: {}",
                         data.len()
                     );
@@ -3564,7 +3564,7 @@ impl BusDevice for AcpiCpuHotplugController {
                         // Only allow the guest to eject vCPUs we expect to be ejected (also deny boot
                         // vcpu).
                         if self.selected_cpu == 0 {
-                            warn!("Ignoring guest request to eject the boot vCPU (CPU 0)");
+                            debug!("Ignoring guest request to eject the boot vCPU (CPU 0)");
                         } else if state.pending_removal.load(Ordering::SeqCst) {
                             if let Err(e) = Self::remove_vcpu(self.selected_cpu, state) {
                                 error!(
@@ -3573,7 +3573,7 @@ impl BusDevice for AcpiCpuHotplugController {
                                 );
                             }
                         } else {
-                            warn!(
+                            debug!(
                                 "Ignoring guest request to eject vCPU {} not marked for \
                                  removal by the VMM",
                                 self.selected_cpu

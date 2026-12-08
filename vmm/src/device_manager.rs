@@ -6605,7 +6605,7 @@ impl BusDevice for DeviceManager {
         match offset {
             PCIU_FIELD_OFFSET => {
                 if data.len() != PCIU_FIELD_SIZE {
-                    warn!("Invalid sized read of PCIU register: {}", data.len());
+                    debug!("Invalid sized read of PCIU register: {}", data.len());
                     return;
                 }
                 data.copy_from_slice(
@@ -6618,7 +6618,7 @@ impl BusDevice for DeviceManager {
             }
             PCID_FIELD_OFFSET => {
                 if data.len() != PCID_FIELD_SIZE {
-                    warn!("Invalid sized read of PCID register: {}", data.len());
+                    debug!("Invalid sized read of PCID register: {}", data.len());
                     return;
                 }
                 data.copy_from_slice(
@@ -6631,18 +6631,18 @@ impl BusDevice for DeviceManager {
             }
             B0EJ_FIELD_OFFSET => {
                 if data.len() != B0EJ_FIELD_SIZE {
-                    warn!("Unexpected B0EJ read width: {}", data.len());
+                    debug!("Unexpected B0EJ read width: {}", data.len());
                     return;
                 }
             }
             PSEG_FIELD_OFFSET => {
                 if data.len() != PSEG_FIELD_SIZE {
-                    warn!("Unexpected PSEG read width: {}", data.len());
+                    debug!("Unexpected PSEG read width: {}", data.len());
                     return;
                 }
                 data.copy_from_slice(&(self.selected_segment as u32).to_le_bytes());
             }
-            _ => error!("Accessing unknown location at base 0x{base:x}, offset 0x{offset:x}"),
+            _ => debug!("Accessing unknown location at base 0x{base:x}, offset 0x{offset:x}"),
         }
 
         debug!("PCI_HP_REG_R: base 0x{base:x}, offset 0x{offset:x}, data {data:?}");
@@ -6652,7 +6652,7 @@ impl BusDevice for DeviceManager {
         match offset {
             B0EJ_FIELD_OFFSET => {
                 if data.len() != B0EJ_FIELD_SIZE {
-                    warn!("Unexpected B0EJ write width: {}", data.len());
+                    debug!("Unexpected B0EJ write width: {}", data.len());
                     return None;
                 }
                 let mut data_array: [u8; 4] = [0, 0, 0, 0];
@@ -6672,14 +6672,14 @@ impl BusDevice for DeviceManager {
             }
             PSEG_FIELD_OFFSET => {
                 if data.len() != PSEG_FIELD_SIZE {
-                    warn!("Unexpected PSEG write width: {}", data.len());
+                    debug!("Unexpected PSEG write width: {}", data.len());
                     return None;
                 }
                 let mut data_array: [u8; 4] = [0, 0, 0, 0];
                 data_array.copy_from_slice(data);
                 let selected_segment = u32::from_le_bytes(data_array) as usize;
                 if selected_segment >= self.pci_segments.len() {
-                    error!(
+                    debug!(
                         "Segment selection out of range: {} >= {}",
                         selected_segment,
                         self.pci_segments.len()
@@ -6688,7 +6688,7 @@ impl BusDevice for DeviceManager {
                 }
                 self.selected_segment = selected_segment;
             }
-            _ => error!("Accessing unknown location at base 0x{base:x}, offset 0x{offset:x}"),
+            _ => debug!("Accessing unknown location at base 0x{base:x}, offset 0x{offset:x}"),
         }
 
         debug!("PCI_HP_REG_W: base 0x{base:x}, offset 0x{offset:x}, data {data:?}");
