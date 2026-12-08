@@ -678,16 +678,10 @@ fn create_rtc_node<T: DeviceInfoForFdt + Clone + Debug>(
 ) -> FdtWriterResult<()> {
     let compatible = b"arm,pl031\0arm,primecell\0";
     let rtc_reg_prop = [dev_info.addr(), dev_info.length()];
-    let irq = [
-        GIC_FDT_IRQ_TYPE_SPI,
-        dev_info.irq() - IRQ_BASE,
-        IRQ_TYPE_LEVEL_HI,
-    ];
 
     let rtc_node = fdt.begin_node(&format!("rtc@{:x}", dev_info.addr()))?;
     fdt.property("compatible", compatible)?;
     fdt.property_array_u64("reg", &rtc_reg_prop)?;
-    fdt.property_array_u32("interrupts", &irq)?;
     fdt.property_u32("clocks", CLOCK_PHANDLE)?;
     fdt.property_string("clock-names", "apb_pclk")?;
     fdt.end_node(rtc_node)?;
