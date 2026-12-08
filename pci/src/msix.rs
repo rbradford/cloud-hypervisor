@@ -331,11 +331,8 @@ impl MsixConfig {
             return;
         }
 
-        // Update interrupt routes
-        // Optimisation: only update routes if the entry is not masked;
-        // this is safe because if the entry is masked (starts masked as per spec)
-        // in the table then it won't be triggered. (See: #4273)
-        if self.enabled && !self.masked && !table_entry.masked() {
+        // Skip route updates while the entry stays masked (see #4273).
+        if self.enabled && !self.masked && !(old_entry.masked() && table_entry.masked()) {
             let config = MsiIrqSourceConfig {
                 high_addr: table_entry.msg_addr_hi,
                 low_addr: table_entry.msg_addr_lo,
@@ -582,11 +579,16 @@ impl MsixCap {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
+
     use vmm_sys_util::eventfd::EventFd;
 
     use super::*;
 
-    struct TestInterruptSourceGroup;
+    #[derive(Default)]
+    struct TestInterruptSourceGroup {
+        masks: Mutex<Vec<bool>>,
+    }
 
     impl InterruptSourceGroup for TestInterruptSourceGroup {
         fn trigger(&self, _index: InterruptIndex) -> io::Result<()> {
@@ -601,10 +603,11 @@ mod tests {
             &self,
             _index: InterruptIndex,
             _config: InterruptSourceConfig,
-            _masked: bool,
+            masked: bool,
             _set_gsi: bool,
         ) -> io::Result<()> {
-            unreachable!()
+            self.masks.lock().unwrap().push(masked);
+            Ok(())
         }
 
         fn set_gsi(&self) -> io::Result<()> {
@@ -613,10 +616,27 @@ mod tests {
     }
 
     #[test]
+    fn test_mask_interrupt_routes() {
+        let group = Arc::new(TestInterruptSourceGroup::default());
+        let mut config = MsixConfig::new(
+            1,
+            Arc::clone(&group) as Arc<dyn InterruptSourceGroup>,
+            0,
+            None,
+        )
+        .unwrap();
+        config.set_msg_ctl(MSIX_ENABLE_MASK);
+        config.write_table(12, &0u32.to_le_bytes());
+        config.write_table(12, &1u32.to_le_bytes());
+        config.write_table(8, &32u32.to_le_bytes());
+        assert_eq!(*group.masks.lock().unwrap(), [true, false, true]);
+    }
+
+    #[test]
     fn test_set_pba_bit() {
         let mut config = MsixConfig::new(
             MAX_MSIX_VECTORS_PER_DEVICE,
-            Arc::new(TestInterruptSourceGroup),
+            Arc::new(TestInterruptSourceGroup::default()),
             0,
             None,
         )
