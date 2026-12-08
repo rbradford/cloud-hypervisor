@@ -9,7 +9,7 @@
 use std::any::Any;
 use std::collections::BTreeMap;
 use std::ops::Deref;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, Mutex};
 use std::{cmp, io, result};
 
@@ -316,6 +316,8 @@ pub struct VirtioPciDeviceActivator {
     memory: Option<GuestMemory>,
     device: Arc<Mutex<dyn VirtioDevice>>,
     device_activated: Arc<AtomicBool>,
+    activation_gen: Arc<AtomicU64>,
+    expected_gen: u64,
     queues: Option<Vec<(u16, Queue, EventFd)>>,
     barrier: Option<Arc<Barrier>>,
     id: String,
@@ -325,26 +327,34 @@ pub struct VirtioPciDeviceActivator {
 
 impl VirtioPciDeviceActivator {
     pub fn activate(mut self) -> ActivateResult {
-        let result = self.device.lock().unwrap().activate(ActivationContext {
-            mem: self.memory.take().unwrap(),
-            interrupt_cb: Arc::clone(&self.interrupt),
-            queues: self.queues.take().unwrap(),
-            device_status: Arc::clone(&self.status),
-            restoring: self.restoring,
-        });
+        let result = {
+            let mut device = self.device.lock().unwrap();
+            if self.activation_gen.load(Ordering::SeqCst) != self.expected_gen
+                || (!self.restoring && self.device_activated.load(Ordering::SeqCst))
+            {
+                Ok(())
+            } else {
+                let result = device.activate(ActivationContext {
+                    mem: self.memory.take().unwrap(),
+                    interrupt_cb: Arc::clone(&self.interrupt),
+                    queues: self.queues.take().unwrap(),
+                    device_status: Arc::clone(&self.status),
+                    restoring: self.restoring,
+                });
+                match &result {
+                    Ok(()) => self.device_activated.store(true, Ordering::SeqCst),
+                    Err(e) => mark_device_needs_reset(
+                        &self.status,
+                        self.interrupt.as_ref(),
+                        format_args!("{}: virtio device activation failed: {e}", self.id),
+                    ),
+                }
+                result
+            }
+        };
 
-        if let Err(e) = &result {
-            mark_device_needs_reset(
-                &self.status,
-                self.interrupt.as_ref(),
-                format_args!("{}: virtio device activation failed: {e}", self.id),
-            );
-        } else {
-            self.device_activated.store(true, Ordering::SeqCst);
-        }
-
-        // Release the barrier regardless of outcome. A failing activate()
-        // would otherwise deadlock the vCPU that wrote DRIVER_OK.
+        // Release the barrier regardless of outcome. A failing or stale
+        // activator would otherwise deadlock the vCPU that wrote DRIVER_OK.
         if let Some(barrier) = self.barrier.take() {
             info!("{}: Waiting for barrier", self.id);
             barrier.wait();
@@ -380,6 +390,7 @@ pub struct VirtioPciDevice {
     // Virtio device reference and status
     device: Arc<Mutex<dyn VirtioDevice>>,
     device_activated: Arc<AtomicBool>,
+    activation_gen: Arc<AtomicU64>,
 
     // PCI interrupts.
     interrupt_status: Arc<AtomicUsize>,
@@ -605,6 +616,7 @@ impl VirtioPciDevice {
             msix_num,
             device,
             device_activated: Arc::new(AtomicBool::new(device_activated)),
+            activation_gen: Arc::new(AtomicU64::new(0)),
             interrupt_status,
             virtio_interrupt,
             queues,
@@ -856,6 +868,8 @@ impl VirtioPciDevice {
             device: Arc::clone(&self.device),
             queues: Some(queues),
             device_activated: Arc::clone(&self.device_activated),
+            activation_gen: Arc::clone(&self.activation_gen),
+            expected_gen: self.activation_gen.load(Ordering::SeqCst),
             barrier,
             id: self.id.clone(),
             status: Arc::clone(&self.common_config.driver_status),
@@ -1270,9 +1284,12 @@ impl PciDevice for VirtioPciDevice {
         // The driver requested a reset by writing 0 to device_status. Per the
         // virtio spec this is permitted at any point in initialisation.
         if status_written && self.is_driver_init() {
-            if self.device_activated.swap(false, Ordering::SeqCst) {
+            {
                 let mut device = self.device.lock().unwrap();
-                device.reset();
+                self.activation_gen.fetch_add(1, Ordering::SeqCst);
+                if self.device_activated.swap(false, Ordering::SeqCst) {
+                    device.reset();
+                }
             }
 
             // Reset queue readiness, the common configuration and ISR status
@@ -1586,6 +1603,7 @@ mod tests {
         });
         let status = Arc::new(AtomicU8::new(DEVICE_DRIVER_OK as u8));
         let device_activated = Arc::new(AtomicBool::new(false));
+        let activation_gen = Arc::new(AtomicU64::new(0));
         let device = Arc::new(Mutex::new(TestVirtioDevice {
             result: Mutex::new(Some(result)),
         }));
@@ -1597,6 +1615,8 @@ mod tests {
             memory: Some(memory),
             device,
             device_activated: Arc::clone(&device_activated),
+            activation_gen,
+            expected_gen: 0,
             queues: Some(Vec::new()),
             barrier: Some(Arc::clone(&barrier)),
             id: "test-dev".to_string(),
@@ -1650,6 +1670,25 @@ mod tests {
         assert_eq!(status.load(Ordering::SeqCst), initial_status);
         assert!(interrupt.triggers.lock().unwrap().is_empty());
 
+        waiter.join().expect("barrier waiter deadlocked");
+    }
+
+    #[test]
+    fn stale_and_duplicate_activators_skip_device_activate() {
+        let (activator, _status, device_activated, _interrupt, barrier) =
+            make_activator(Err(ActivateError::BadActivate));
+        activator.activation_gen.fetch_add(1, Ordering::SeqCst);
+        let waiter = thread::spawn(move || barrier.wait());
+        activator.activate().unwrap();
+        assert!(!device_activated.load(Ordering::SeqCst));
+        waiter.join().expect("barrier waiter deadlocked");
+
+        let (activator, _status, device_activated, _interrupt, barrier) =
+            make_activator(Err(ActivateError::BadActivate));
+        device_activated.store(true, Ordering::SeqCst);
+        let waiter = thread::spawn(move || barrier.wait());
+        activator.activate().unwrap();
+        assert!(device_activated.load(Ordering::SeqCst));
         waiter.join().expect("barrier waiter deadlocked");
     }
 
