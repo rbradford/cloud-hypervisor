@@ -22,6 +22,8 @@ const INDEX_MASK: u8 = 0x7f;
 const INDEX_OFFSET: u64 = 0x0;
 const DATA_OFFSET: u64 = 0x1;
 const DATA_LEN: usize = 128;
+const RTC_REG_B: usize = 0x0b;
+const RTC_REG_B_24H: u8 = 0x02;
 pub const CMOS_SNAPSHOT_ID: &str = "__cmos";
 
 #[derive(Serialize, Deserialize)]
@@ -50,6 +52,8 @@ impl Cmos {
         state: Option<CmosState>,
     ) -> Cmos {
         let mut data = [0u8; DATA_LEN];
+        // Status Register B: 24-hour mode, BCD.
+        data[RTC_REG_B] = RTC_REG_B_24H;
 
         // Extended memory from 16 MB to 4 GB in units of 64 KB
         let ext_mem = min(
