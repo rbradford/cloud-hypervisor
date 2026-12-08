@@ -1204,10 +1204,7 @@ impl PciDevice for VirtioPciDevice {
                     .write(o - COMMON_CONFIG_BAR_OFFSET, data, &mut self.queues);
             }
             o if (ISR_CONFIG_BAR_OFFSET..ISR_CONFIG_BAR_OFFSET + ISR_CONFIG_SIZE).contains(&o) => {
-                if let Some(v) = data.first() {
-                    self.interrupt_status
-                        .fetch_and(!(*v as usize), Ordering::AcqRel);
-                }
+                // ISR status is read-only with read-to-clear semantics.
             }
             o if (DEVICE_CONFIG_BAR_OFFSET..DEVICE_CONFIG_BAR_OFFSET + DEVICE_CONFIG_SIZE)
                 .contains(&o) =>
@@ -1717,6 +1714,23 @@ mod tests {
         // Writing 0 to device_status requests a device reset.
         dev.write_bar(0, COMMON_CONFIG_BAR_OFFSET + 0x14, &[0]);
         assert_eq!(dev.interrupt_status.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn isr_writes_leave_pending_bits_untouched() {
+        let mut dev = make_virtio_pci_device();
+        dev.common_config.driver_status.store(1, Ordering::Release);
+        dev.virtio_interrupt
+            .trigger(VirtioInterruptType::Config)
+            .unwrap();
+
+        dev.write_bar(0, ISR_CONFIG_BAR_OFFSET, &[0xff]);
+        let mut isr = [0u8; 1];
+        dev.read_bar(0, ISR_CONFIG_BAR_OFFSET, &mut isr);
+        assert_eq!(isr[0], ISR_STATUS_CONFIG_BIT as u8);
+
+        dev.read_bar(0, ISR_CONFIG_BAR_OFFSET, &mut isr);
+        assert_eq!(isr[0], 0);
     }
 
     #[test]
