@@ -124,6 +124,7 @@ pub struct Vdpa {
     id: String,
     vhost: Option<VhostKernVdpa<GuestMemory>>,
     iova_range: VhostVdpaIovaRange,
+    config_size: u32,
     enabled_queues: BTreeMap<u16, bool>,
     backend_features: u64,
     migrating: bool,
@@ -155,6 +156,7 @@ impl Vdpa {
             acked_features,
             queue_sizes,
             iova_range,
+            config_size,
             backend_features,
             paused,
         ) = if let Some(state) = state {
@@ -165,6 +167,8 @@ impl Vdpa {
                 .set_config(0, state.config.as_slice())
                 .map_err(Error::SetConfig)?;
 
+            let config_size = u32::try_from(state.config.len()).unwrap_or(u32::MAX);
+
             (
                 state.device_type,
                 state.avail_features,
@@ -174,6 +178,7 @@ impl Vdpa {
                     first: state.iova_range_first,
                     last: state.iova_range_last,
                 },
+                config_size,
                 state.backend_features,
                 false,
             )
@@ -187,6 +192,7 @@ impl Vdpa {
             vhost.set_backend_features_acked(backend_features);
 
             let iova_range = vhost.get_iova_range().map_err(Error::GetIovaRange)?;
+            let config_size = vhost.get_config_size().map_err(Error::GetConfigSize)?;
 
             if avail_features & (1u64 << VIRTIO_F_ACCESS_PLATFORM) == 0 {
                 return Err(Error::MissingAccessPlatformVirtioFeature);
@@ -198,6 +204,7 @@ impl Vdpa {
                 0,
                 vec![queue_size; num_queues as usize],
                 iova_range,
+                config_size,
                 backend_features,
                 false,
             )
@@ -215,10 +222,17 @@ impl Vdpa {
             id,
             vhost: Some(vhost),
             iova_range,
+            config_size,
             enabled_queues: BTreeMap::new(),
             backend_features,
             migrating: false,
         })
+    }
+
+    fn config_access_in_bounds(&self, offset: u64, len: usize) -> bool {
+        offset
+            .checked_add(len as u64)
+            .is_some_and(|end| end <= u64::from(self.config_size))
     }
 
     fn enable_vrings(&mut self, enable: bool) -> Result<()> {
@@ -451,7 +465,15 @@ impl VirtioDevice for Vdpa {
         self.common.ack_features(value);
     }
 
+    fn config_size(&self) -> Option<u64> {
+        Some(u64::from(self.config_size))
+    }
+
     fn read_config(&self, offset: u64, data: &mut [u8]) {
+        if !self.config_access_in_bounds(offset, data.len()) {
+            data.fill(0);
+            return;
+        }
         let Some(vhost) = &self.vhost else {
             error!("Failed reading virtio config: {}", Error::MissingDevice);
             return;
@@ -462,6 +484,9 @@ impl VirtioDevice for Vdpa {
     }
 
     fn write_config(&mut self, offset: u64, data: &[u8]) {
+        if !self.config_access_in_bounds(offset, data.len()) {
+            return;
+        }
         let Some(vhost) = &self.vhost else {
             error!("Failed writing virtio config: {}", Error::MissingDevice);
             return;
@@ -755,6 +780,7 @@ mod tests {
             id: "test".to_string(),
             vhost: None,
             iova_range: VhostVdpaIovaRange { first: 0, last: 0 },
+            config_size: 4,
             enabled_queues: BTreeMap::new(),
             backend_features: 0,
             migrating: false,
@@ -786,6 +812,7 @@ mod tests {
             id: "test".to_string(),
             vhost: None,
             iova_range: VhostVdpaIovaRange { first: 0, last: 0 },
+            config_size: 4,
             enabled_queues: BTreeMap::new(),
             backend_features: 0,
             migrating: false,
@@ -829,5 +856,27 @@ mod tests {
             driver_ok,
             driver_ok | (DEVICE_NEEDS_RESET as u8)
         ));
+    }
+
+    #[test]
+    fn out_of_range_config_reads_return_zeroes() {
+        let mut vdpa = Vdpa {
+            common: VirtioCommon::new(false).unwrap(),
+            id: "test".to_string(),
+            vhost: None,
+            iova_range: VhostVdpaIovaRange { first: 0, last: 0 },
+            config_size: 8,
+            enabled_queues: BTreeMap::new(),
+            backend_features: 0,
+            migrating: false,
+        };
+        assert_eq!(vdpa.config_size(), Some(8));
+
+        for offset in [6u64, 8, u64::MAX - 1] {
+            let mut buf = [0xffu8; 4];
+            vdpa.read_config(offset, &mut buf);
+            assert_eq!(buf, [0u8; 4]);
+            vdpa.write_config(offset, &[1, 2, 3, 4]);
+        }
     }
 }
