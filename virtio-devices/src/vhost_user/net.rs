@@ -365,13 +365,22 @@ impl VirtioDevice for Net {
             .vu_common
             .virtio_common
             .feature_acked(VIRTIO_RING_F_EVENT_IDX.into());
+        let ctrl_queue_index = if self
+            .vu_common
+            .virtio_common
+            .feature_acked(VIRTIO_NET_F_MQ.into())
+        {
+            self.vu_common.vu_num_queues
+        } else {
+            DEFAULT_QUEUE_NUMBER
+        };
         if self
             .vu_common
             .virtio_common
             .feature_acked(VIRTIO_NET_F_CTRL_VQ.into())
             && let Some(position) = queues
                 .iter()
-                .position(|(index, _, _)| *index == self.vu_common.vu_num_queues)
+                .position(|(index, _, _)| *index == ctrl_queue_index)
         {
             let (ctrl_queue_index, mut ctrl_queue, ctrl_queue_evt) = queues.remove(position);
 
@@ -586,5 +595,154 @@ mod tests {
         let net = test_net(1 << VIRTIO_NET_F_STATUS, None).unwrap();
 
         assert_eq!(read_status(&net), VIRTIO_NET_S_LINK_UP as u16);
+    }
+
+    #[test]
+    fn test_ctrl_queue_index_depends_on_mq_negotiation() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::{UnixListener, UnixStream};
+        use std::sync::atomic::AtomicU8;
+        use std::thread;
+
+        use vhost::vhost_user::message::{
+            FrontendReq, VhostUserHeaderFlag, VhostUserVirtioFeatures,
+        };
+        use virtio_queue::Queue;
+        use vm_memory::{FileOffset, GuestAddress};
+        use vmm_sys_util::tempdir::TempDir;
+        use vmm_sys_util::tempfile::TempFile;
+
+        use crate::GuestMemory;
+        use crate::vsock::tests::NoopVirtioInterrupt;
+
+        fn read_req(stream: &mut UnixStream) -> Option<(u32, Vec<u8>)> {
+            let mut hdr = [0u8; 12];
+            if stream.read_exact(&mut hdr).is_err() {
+                return None;
+            }
+            let req = u32::from_ne_bytes(*hdr[0..4].as_array().unwrap());
+            let size = u32::from_ne_bytes(*hdr[8..12].as_array().unwrap()) as usize;
+            let mut payload = vec![0u8; size];
+            stream.read_exact(&mut payload).unwrap();
+            Some((req, payload))
+        }
+
+        fn write_reply(stream: &mut UnixStream, req: FrontendReq, value: u64) {
+            let mut reply = Vec::with_capacity(20);
+            reply.extend_from_slice(&u32::from(req).to_ne_bytes());
+            reply.extend_from_slice(&(VhostUserHeaderFlag::REPLY.bits() | 1).to_ne_bytes());
+            reply.extend_from_slice(&8u32.to_ne_bytes());
+            reply.extend_from_slice(&value.to_ne_bytes());
+            stream.write_all(&reply).unwrap();
+        }
+
+        for mq_negotiated in [false, true] {
+            let expected_data_queues: Vec<u32> = if mq_negotiated {
+                vec![0, 1, 2, 3]
+            } else {
+                vec![0, 1]
+            };
+            let ctrl_idx = expected_data_queues.len() as u16;
+
+            let dir = TempDir::new_with_prefix("/tmp/vhost-user-net-ctrl-").unwrap();
+            let socket_path = dir.as_path().join("backend.sock");
+            let listener = UnixListener::bind(&socket_path).unwrap();
+            let features = (1u64 << VIRTIO_NET_F_CTRL_VQ)
+                | (1u64 << VIRTIO_NET_F_MQ)
+                | VhostUserVirtioFeatures::PROTOCOL_FEATURES.bits();
+            let proto = VhostUserProtocolFeatures::MQ.bits();
+
+            let backend = thread::spawn(move || {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut seen_vring_num = Vec::new();
+                while let Some((req, payload)) = read_req(&mut stream) {
+                    match req {
+                        x if x == u32::from(FrontendReq::GET_FEATURES) => {
+                            write_reply(&mut stream, FrontendReq::GET_FEATURES, features);
+                        }
+                        x if x == u32::from(FrontendReq::GET_PROTOCOL_FEATURES) => {
+                            write_reply(&mut stream, FrontendReq::GET_PROTOCOL_FEATURES, proto);
+                        }
+                        x if x == u32::from(FrontendReq::GET_QUEUE_NUM) => {
+                            write_reply(&mut stream, FrontendReq::GET_QUEUE_NUM, 4);
+                        }
+                        x if x == u32::from(FrontendReq::SET_VRING_NUM) => {
+                            seen_vring_num
+                                .push(u32::from_ne_bytes(*payload[0..4].as_array().unwrap()));
+                        }
+                        x if x == u32::from(FrontendReq::GET_VRING_BASE) => {
+                            let idx = u32::from_ne_bytes(*payload[0..4].as_array().unwrap());
+                            write_reply(&mut stream, FrontendReq::GET_VRING_BASE, u64::from(idx));
+                        }
+                        _ => {}
+                    }
+                }
+                seen_vring_num
+            });
+
+            let mut mac = None;
+            let mut net = Net::new(
+                "net0".to_string(),
+                &mut mac,
+                None,
+                VhostUserConfig {
+                    socket: socket_path.to_str().unwrap().to_string(),
+                    num_queues: 4,
+                    queue_size: 16,
+                },
+                false,
+                SeccompAction::Allow,
+                EventFd::new(libc::EFD_NONBLOCK).unwrap(),
+                false,
+                None,
+                None,
+                false,
+                false,
+                false,
+            )
+            .unwrap();
+
+            let mut acked = 1u64 << VIRTIO_NET_F_CTRL_VQ;
+            if mq_negotiated {
+                acked |= 1u64 << VIRTIO_NET_F_MQ;
+            }
+            net.ack_features(acked);
+
+            let backing = TempFile::new().unwrap();
+            let file = backing.as_file().try_clone().unwrap();
+            file.set_len(0x4000).unwrap();
+            let mem = GuestMemory::from_ranges_with_files(&[(
+                GuestAddress(0),
+                0x4000,
+                Some(FileOffset::new(file, 0)),
+            )])
+            .unwrap();
+
+            let mut queues = Vec::new();
+            for idx in 0..=ctrl_idx {
+                let mut q = Queue::new(16).unwrap();
+                q.set_size(16);
+                q.set_desc_table_address(Some(0x0), Some(0));
+                q.set_avail_ring_address(Some(0x100), Some(0));
+                q.set_used_ring_address(Some(0x200), Some(0));
+                q.set_ready(true);
+                queues.push((idx, q, EventFd::new(libc::EFD_NONBLOCK).unwrap()));
+            }
+
+            net.activate(ActivationContext {
+                mem,
+                interrupt_cb: Arc::new(NoopVirtioInterrupt {}),
+                queues,
+                device_status: Arc::new(AtomicU8::new(0)),
+                restoring: false,
+            })
+            .unwrap();
+
+            assert!(net.vu_common.virtio_common.workers.is_some());
+
+            net.reset();
+            drop(net);
+            assert_eq!(backend.join().unwrap(), expected_data_queues);
+        }
     }
 }
