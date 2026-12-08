@@ -857,7 +857,18 @@ impl Smmuv3 {
             .map_err(|e| Error::BackendStream(sid, e));
         }
 
-        match self.fetch_ste(sid)? {
+        let ste = match self.fetch_ste(sid) {
+            Ok(ste) => ste,
+            Err(e) => {
+                debug!("SMMUv3 failed to fetch STE for SID {sid:#x}: {e}");
+                return self
+                    .backend
+                    .set_blocking(sid)
+                    .map_err(|err| Error::BackendStream(sid, err));
+            }
+        };
+
+        let res = match ste {
             Some(SteConfig {
                 config: STE_CONFIG_BYPASS,
                 ..
@@ -868,9 +879,20 @@ impl Smmuv3 {
             }) => self
                 .backend
                 .install_table_entry(sid, TableEntry::Smmuv3Ste(words)),
-            _ => self.backend.set_blocking(sid),
+            _ => {
+                return self
+                    .backend
+                    .set_blocking(sid)
+                    .map_err(|e| Error::BackendStream(sid, e));
+            }
+        };
+
+        if let Err(e) = res {
+            let _ = self.backend.set_blocking(sid);
+            return Err(Error::BackendStream(sid, e));
         }
-        .map_err(|e| Error::BackendStream(sid, e))
+
+        Ok(())
     }
 
     fn configure_all_streams(&mut self) -> Result<(), Error> {
@@ -1696,13 +1718,19 @@ mod tests {
 
     struct RecordingBackend {
         device_ids: Vec<u32>,
+        fail_install_sids: Vec<u32>,
         actions: Mutex<Vec<StreamAction>>,
     }
 
     impl RecordingBackend {
         fn new(device_ids: Vec<u32>) -> Arc<Self> {
+            Self::with_failing_installs(device_ids, Vec::new())
+        }
+
+        fn with_failing_installs(device_ids: Vec<u32>, fail_install_sids: Vec<u32>) -> Arc<Self> {
             Arc::new(Self {
                 device_ids,
+                fail_install_sids,
                 actions: Mutex::new(Vec::new()),
             })
         }
@@ -1733,6 +1761,9 @@ mod tests {
                 .lock()
                 .unwrap()
                 .push(StreamAction::Install(device_id));
+            if self.fail_install_sids.contains(&device_id) {
+                return Err(IommuError::Backend(io::Error::other("install failed")));
+            }
             Ok(())
         }
 
@@ -1852,5 +1883,61 @@ mod tests {
 
         smmuv3.handle_cfgi_ste(4).unwrap();
         assert_eq!(backend.take_actions(), vec![StreamAction::Passthrough(4)]);
+    }
+
+    #[test]
+    fn test_configure_stream_fails_closed_on_ste_fetch_and_backend_error() {
+        let mem = GuestMemory::from_ranges(&[(GuestAddress(0), 0x1_0000)]).unwrap();
+        let strtab_base: u64 = 0x2000;
+        mem.memory()
+            .write_obj::<u64>(
+                STE_V | (u64::from(STE_CONFIG_S1_ONLY) << STE_CONFIG_SHIFT),
+                GuestAddress(strtab_base),
+            )
+            .unwrap();
+        mem.memory()
+            .write_obj::<u64>(u64::from(CMD_CFGI_STE), GuestAddress(TEST_CMDQ_BASE))
+            .unwrap();
+        mem.memory()
+            .write_obj::<u64>(0, GuestAddress(TEST_CMDQ_BASE + 8))
+            .unwrap();
+
+        let backend = RecordingBackend::with_failing_installs(vec![0], vec![0]);
+        let group = || Arc::new(NoopInterrupts) as Arc<dyn InterruptSourceGroup>;
+        let mut smmuv3 = Smmuv3::new(
+            "smmuv3".to_string(),
+            mem,
+            Smmuv3Interrupts {
+                event: group(),
+                gerror: group(),
+                sync: group(),
+                cmdqv_error: None,
+            },
+            Arc::clone(&backend) as Arc<dyn PhysicalIommu>,
+            None,
+            None,
+        );
+        smmuv3.write_reg(CMDQ_BASE, TEST_CMDQ_BASE | 4, 8).unwrap();
+        smmuv3.write_reg(STRTAB_BASE, 0x20_0000, 8).unwrap();
+        smmuv3.write_reg(STRTAB_BASE_CFG, 4, 4).unwrap();
+        smmuv3
+            .write_reg(CR0, u64::from(CR0_SMMUEN | CR0_CMDQEN), 4)
+            .unwrap();
+        assert_eq!(backend.take_actions(), vec![StreamAction::Blocking(0)]);
+
+        // Unmapped STE fetch blocks the stream without stalling CMDQ.
+        smmuv3.write_reg(CMDQ_PROD, 1, 4).unwrap();
+        assert_eq!(cmdq_error(&smmuv3), 0);
+        assert_eq!(smmuv3.cmdq_cons & 0xf, 1);
+        assert_eq!(backend.take_actions(), vec![StreamAction::Blocking(0)]);
+
+        // Backend install error blocks the stream before returning the error.
+        smmuv3.write_reg(STRTAB_BASE, strtab_base, 8).unwrap();
+        let err = smmuv3.configure_stream(0).unwrap_err();
+        assert_matches!(err, Error::BackendStream(0, _));
+        assert_eq!(
+            backend.take_actions(),
+            vec![StreamAction::Install(0), StreamAction::Blocking(0)]
+        );
     }
 }
