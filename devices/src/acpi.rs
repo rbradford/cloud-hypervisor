@@ -65,16 +65,19 @@ impl AcpiShutdownDevice {
 // Same I/O port used for shutdown and reboot
 impl BusDevice for AcpiShutdownDevice {
     // Spec has all fields as zero
-    fn read(&mut self, _base: u64, _offset: u64, data: &mut [u8]) {
-        if data.len() != 1 {
-            debug!("Invalid sized read of ACPI shutdown device: {}", data.len());
+    fn read(&mut self, _base: u64, offset: u64, data: &mut [u8]) {
+        if data.len() != 1 || offset != 0 {
+            debug!(
+                "Invalid read of ACPI shutdown device: offset {offset:#x} size {}",
+                data.len()
+            );
         }
     }
 
-    fn write(&mut self, _base: u64, _offset: u64, data: &[u8]) -> Option<Arc<Barrier>> {
-        if data.len() != 1 {
+    fn write(&mut self, _base: u64, offset: u64, data: &[u8]) -> Option<Arc<Barrier>> {
+        if data.len() != 1 || offset != 0 {
             debug!(
-                "Invalid sized write of ACPI shutdown device: {}",
+                "Invalid write of ACPI shutdown device: offset {offset:#x} size {}",
                 data.len()
             );
             return None;

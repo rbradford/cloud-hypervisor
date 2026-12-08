@@ -2220,7 +2220,7 @@ impl DeviceManager {
 
             self.address_manager
                 .io_bus
-                .insert(shutdown_device, shutdown_pio_address.into(), 0x4)
+                .insert(shutdown_device, shutdown_pio_address.into(), 0x1)
                 .map_err(DeviceManagerError::BusError)?;
 
             self.acpi_platform_addresses.sleep_control_reg_address =
