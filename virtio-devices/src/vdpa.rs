@@ -335,13 +335,15 @@ impl Vdpa {
     }
 
     fn reset_vdpa(&mut self) -> Result<()> {
-        self.enable_vrings(false)?;
-
-        self.vhost
+        let disabled = self.enable_vrings(false);
+        let reset = self
+            .vhost
             .as_ref()
             .ok_or(Error::MissingDevice)?
             .set_status(0)
-            .map_err(Error::SetStatus)
+            .map_err(Error::SetStatus);
+
+        reset.and(disabled)
     }
 
     /// # SAFETY
