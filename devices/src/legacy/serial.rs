@@ -22,6 +22,7 @@ const FIFO_SIZE: usize = 0x40;
 const DATA: u8 = 0;
 const IER: u8 = 1;
 const IIR: u8 = 2;
+const FCR: u8 = 2;
 const LCR: u8 = 3;
 const MCR: u8 = 4;
 const LSR: u8 = 5;
@@ -39,6 +40,10 @@ const IIR_FIFO_BITS: u8 = 0xc0;
 const IIR_NONE_BIT: u8 = 0x1;
 const IIR_THR_BIT: u8 = 0x2;
 const IIR_RECV_BIT: u8 = 0x4;
+
+const FCR_FIFO_ENABLE_BIT: u8 = 0x1;
+const FCR_RECV_RESET_BIT: u8 = 0x2;
+const FCR_STORED_BITS: u8 = 0xc9;
 
 const LCR_DLAB_BIT: u8 = 0x80;
 
@@ -68,11 +73,16 @@ pub struct Serial {
     modem_control: u8,
     modem_status: u8,
     scratch: u8,
+    fifo_control: u8,
     baud_divisor: u16,
     in_buffer: VecDeque<u8>,
     interrupt: Arc<dyn InterruptSourceGroup>,
     out: Option<Box<dyn io::Write + Send>>,
     in_buffer_empty_evt: Option<EventFd>,
+}
+
+fn default_fifo_control() -> u8 {
+    FCR_FIFO_ENABLE_BIT
 }
 
 #[derive(Serialize, Deserialize)]
@@ -84,6 +94,8 @@ pub struct SerialState {
     modem_control: u8,
     modem_status: u8,
     scratch: u8,
+    #[serde(default = "default_fifo_control")]
+    fifo_control: u8,
     baud_divisor: u16,
     in_buffer: Vec<u8>,
 }
@@ -103,6 +115,7 @@ impl Serial {
             modem_control,
             modem_status,
             scratch,
+            fifo_control,
             baud_divisor,
             in_buffer,
         ) = if let Some(state) = state {
@@ -114,6 +127,7 @@ impl Serial {
                 state.modem_control,
                 state.modem_status,
                 state.scratch,
+                state.fifo_control,
                 state.baud_divisor,
                 state.in_buffer.into(),
             )
@@ -125,6 +139,7 @@ impl Serial {
                 DEFAULT_LINE_STATUS,
                 DEFAULT_MODEM_CONTROL,
                 DEFAULT_MODEM_STATUS,
+                0,
                 0,
                 DEFAULT_BAUD_DIVISOR,
                 VecDeque::new(),
@@ -140,6 +155,7 @@ impl Serial {
             modem_control,
             modem_status,
             scratch,
+            fifo_control,
             baud_divisor,
             in_buffer,
             interrupt,
@@ -294,6 +310,25 @@ impl Serial {
                     self.raise_thr_empty_interrupt()?;
                 }
             }
+            FCR => {
+                if (v ^ self.fifo_control) & FCR_FIFO_ENABLE_BIT != 0 || v & FCR_RECV_RESET_BIT != 0
+                {
+                    let had_data = !self.in_buffer.is_empty();
+                    self.in_buffer.clear();
+                    self.line_status &= !LSR_DATA_BIT;
+                    if had_data
+                        && let Some(evt) = self.in_buffer_empty_evt.as_ref()
+                        && let Err(e) = evt.write(1)
+                    {
+                        error!("Failed to signal serial input buffer empty: {e}");
+                    }
+                }
+                self.fifo_control = if v & FCR_FIFO_ENABLE_BIT != 0 {
+                    v & FCR_STORED_BITS
+                } else {
+                    0
+                };
+            }
             LCR => self.line_control = v,
             MCR => self.modem_control = v,
             SCR => self.scratch = v,
@@ -311,6 +346,7 @@ impl Serial {
             modem_control: self.modem_control,
             modem_status: self.modem_status,
             scratch: self.scratch,
+            fifo_control: self.fifo_control,
             baud_divisor: self.baud_divisor,
             in_buffer: self.in_buffer.clone().into(),
         }
@@ -347,7 +383,12 @@ impl BusDevice for Serial {
                 if highest_pending_interrupt == IIR_THR_BIT {
                     self.del_intr_bit(IIR_THR_BIT);
                 }
-                highest_pending_interrupt | IIR_FIFO_BITS
+                let fifo = if self.fifo_control & FCR_FIFO_ENABLE_BIT != 0 {
+                    IIR_FIFO_BITS
+                } else {
+                    0
+                };
+                highest_pending_interrupt | fifo
             }
             LCR => self.line_control,
             MCR => self.modem_control,
