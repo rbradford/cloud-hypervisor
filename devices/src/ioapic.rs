@@ -339,15 +339,9 @@ impl Ioapic {
         let destination_mode = destination_mode(entry);
         let destination_id = destination_field(entry);
 
-        // When this bit is set, the message is directed to the processor with
-        // the lowest interrupt priority among processors that can receive the
-        // interrupt.
-        let redirection_hint: u8 = 1;
-
         // Generate MSI message address
         let low_addr: u32 = self.apic_address.0 as u32
             | (u32::from(destination_id) << 12)
-            | (u32::from(redirection_hint) << 3)
             | (u32::from(destination_mode) << 2);
 
         // Validate Trigger Mode value
