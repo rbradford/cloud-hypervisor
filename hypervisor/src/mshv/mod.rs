@@ -97,6 +97,12 @@ const SVM_EXITCODE_CPUID: u32 = 0x72;
 #[cfg(feature = "sev_snp")]
 const SVM_EXITCODE_MSR: u32 = 0x7c;
 
+// GHCB NAE return codes (AMD GHCB Specification v2, Section 2.3.1)
+#[cfg(feature = "sev_snp")]
+const GHCB_HV_RESP_MALFORMED_INPUT: u64 = 2;
+#[cfg(feature = "sev_snp")]
+const GHCB_ERR_INVALID_INPUT: u64 = 5;
+
 #[cfg(target_arch = "x86_64")]
 impl From<MshvClockData> for ClockData {
     fn from(d: MshvClockData) -> Self {
@@ -882,7 +888,12 @@ impl cpu::Vcpu for MshvVcpu {
                     // SAFETY: Accessing a union element from bindgen generated bindings.
                     let ghcb_op = unsafe { ghcb_msr.__bindgen_anon_2.ghcb_info() as u32 };
                     // Sanity check on the header fields before handling other operations.
-                    assert!(info.header.intercept_access_type == HV_INTERCEPT_ACCESS_EXECUTE as u8);
+                    if info.header.intercept_access_type != HV_INTERCEPT_ACCESS_EXECUTE as u8 {
+                        return Err(cpu::HypervisorCpuError::RunVcpu(anyhow!(
+                            "VMGEXIT intercept_access_type {} not EXECUTE",
+                            info.header.intercept_access_type,
+                        )));
+                    }
 
                     match ghcb_op {
                         GHCB_INFO_SPECIAL_DBGPRINT => {
@@ -899,8 +910,11 @@ impl cpu::Vcpu for MshvVcpu {
                             // print them out together or implement some rate limiting.]
                         }
                         GHCB_INFO_HYP_FEATURE_REQUEST => {
-                            // Pre-condition: GHCB data must be zero
-                            assert!(ghcb_data == 0);
+                            if ghcb_data != 0 {
+                                return Err(cpu::HypervisorCpuError::RunVcpu(anyhow!(
+                                    "GHCB_INFO_HYP_FEATURE_REQUEST has non-zero data: {ghcb_data:#x}"
+                                )));
+                            }
                             let mut ghcb_response = GHCB_INFO_HYP_FEATURE_RESPONSE as u64;
                             // Indicate support for basic SEV-SNP features
                             ghcb_response |=
@@ -968,7 +982,7 @@ impl cpu::Vcpu for MshvVcpu {
                             let cpu_leaf = self
                                 .fd
                                 .get_cpuid_values(sev_cpuid_function, 0, 0, 0)
-                                .unwrap();
+                                .map_err(|e| cpu::HypervisorCpuError::GetCpuidVales(e.into()))?;
                             let ebx = cpu_leaf[1];
                             // First 6-byte of EBX represents page table encryption bit number
                             let pbit_encryption = (ebx & 0x3f) as u8;
@@ -1039,7 +1053,9 @@ impl cpu::Vcpu for MshvVcpu {
                                                 name: hv_register_name_HV_X64_REGISTER_SEV_DOORBELL_GPA,
                                                 ..Default::default()
                                             } ];
-                                            self.fd.get_reg(&mut reg_assocs).unwrap();
+                                            self.fd.get_reg(&mut reg_assocs).map_err(|e| {
+                                                cpu::HypervisorCpuError::GetRegister(e.into())
+                                            })?;
                                             // SAFETY: Accessing a union element from bindgen generated bindings.
                                             let doorbell_gpa = unsafe { reg_assocs[0].value.reg64 };
 
@@ -1051,14 +1067,10 @@ impl cpu::Vcpu for MshvVcpu {
                                         SVM_NAE_HV_DOORBELL_PAGE_CLEAR => {
                                             set_svm_field_u64_ptr!(ghcb, exit_info2, 0);
                                         }
-                                        #[expect(
-                                            clippy::panic,
-                                            reason = "unsupported GHCB request"
-                                        )]
                                         _ => {
-                                            panic!(
-                                                "SVM_EXITCODE_HV_DOORBELL_PAGE: Unhandled exit code: {exit_info1:0x}"
-                                            );
+                                            return Err(cpu::HypervisorCpuError::RunVcpu(anyhow!(
+                                                "SVM_EXITCODE_HV_DOORBELL_PAGE: unsupported exit_info1 {exit_info1:#x}"
+                                            )));
                                         }
                                     }
                                 }
@@ -1112,50 +1124,68 @@ impl cpu::Vcpu for MshvVcpu {
                                 SVM_EXITCODE_MMIO_READ => {
                                     let src_gpa =
                                         info.__bindgen_anon_2.__bindgen_anon_1.sw_exit_info1;
-                                    let data_len =
-                                        info.__bindgen_anon_2.__bindgen_anon_1.sw_exit_info2
-                                            as usize;
-                                    // Sanity check to make sure data len is within supported range.
-                                    assert!(data_len <= 0x8);
+                                    let raw_len =
+                                        info.__bindgen_anon_2.__bindgen_anon_1.sw_exit_info2;
+                                    if raw_len == 0 {
+                                        self.clear_swexit_info1()?;
+                                    } else if raw_len > 8 {
+                                        warn!("MMIO_READ data_len {raw_len} exceeds GHCB slot");
+                                        self.ghcb_set_error(
+                                            GHCB_HV_RESP_MALFORMED_INPUT,
+                                            GHCB_ERR_INVALID_INPUT,
+                                        );
+                                    } else {
+                                        let data_len = raw_len as usize;
+                                        let mut data = [0u8; 8];
+                                        if let Some(vm_ops) = &self.vm_ops {
+                                            vm_ops
+                                                .mmio_read(src_gpa, &mut data[..data_len])
+                                                .map_err(|e| {
+                                                    cpu::HypervisorCpuError::RunVcpu(e.into())
+                                                })?;
+                                        }
+                                        // SAFETY: Updating the value of mapped area
+                                        unsafe {
+                                            ptr::write_volatile(
+                                                ptr::addr_of_mut!((*ghcb).shared[0]),
+                                                u64::from_le_bytes(data),
+                                            );
+                                        }
 
-                                    let mut data: Vec<u8> = vec![0; data_len];
-                                    if let Some(vm_ops) = &self.vm_ops {
-                                        vm_ops.mmio_read(src_gpa, &mut data).map_err(|e| {
-                                            cpu::HypervisorCpuError::RunVcpu(e.into())
-                                        })?;
+                                        // Clear the SW_EXIT_INFO1 register to indicate no error
+                                        self.clear_swexit_info1()?;
                                     }
-                                    // Copy the data to the shared buffer of the GHCB page
-                                    let mut buffer_data = [0; 8];
-                                    buffer_data[..data_len].copy_from_slice(&data[..data_len]);
-                                    // SAFETY: Updating the value of mapped area
-                                    unsafe { (*ghcb).shared[0] = u64::from_le_bytes(buffer_data) };
-
-                                    // Clear the SW_EXIT_INFO1 register to indicate no error
-                                    self.clear_swexit_info1()?;
                                 }
                                 SVM_EXITCODE_MMIO_WRITE => {
                                     let dst_gpa =
                                         info.__bindgen_anon_2.__bindgen_anon_1.sw_exit_info1;
-                                    let data_len =
-                                        info.__bindgen_anon_2.__bindgen_anon_1.sw_exit_info2
-                                            as usize;
-                                    // Sanity check to make sure data len is within supported range.
-                                    assert!(data_len <= 0x8);
+                                    let raw_len =
+                                        info.__bindgen_anon_2.__bindgen_anon_1.sw_exit_info2;
+                                    if raw_len == 0 {
+                                        self.clear_swexit_info1()?;
+                                    } else if raw_len > 8 {
+                                        warn!("MMIO_WRITE data_len {raw_len} exceeds GHCB slot");
+                                        self.ghcb_set_error(
+                                            GHCB_HV_RESP_MALFORMED_INPUT,
+                                            GHCB_ERR_INVALID_INPUT,
+                                        );
+                                    } else {
+                                        let data_len = raw_len as usize;
+                                        // SAFETY: Accessing data from a mapped address
+                                        let data = unsafe {
+                                            ptr::read_volatile(ptr::addr_of!((*ghcb).shared[0]))
+                                                .to_le_bytes()
+                                        };
 
-                                    let mut data = vec![0; data_len];
-                                    // SAFETY: Accessing data from a mapped address
-                                    let bytes_shared_ghcb =
-                                        unsafe { (*ghcb).shared[0].to_le_bytes() };
-                                    data.copy_from_slice(&bytes_shared_ghcb[..data_len]);
+                                        if let Some(vm_ops) = &self.vm_ops {
+                                            vm_ops.mmio_write(dst_gpa, &data[..data_len]).map_err(
+                                                |e| cpu::HypervisorCpuError::RunVcpu(e.into()),
+                                            )?;
+                                        }
 
-                                    if let Some(vm_ops) = &self.vm_ops {
-                                        vm_ops.mmio_write(dst_gpa, &data).map_err(|e| {
-                                            cpu::HypervisorCpuError::RunVcpu(e.into())
-                                        })?;
+                                        // Clear the SW_EXIT_INFO1 register to indicate no error
+                                        self.clear_swexit_info1()?;
                                     }
-
-                                    // Clear the SW_EXIT_INFO1 register to indicate no error
-                                    self.clear_swexit_info1()?;
                                 }
                                 SVM_EXITCODE_SNP_GUEST_REQUEST
                                 | SVM_EXITCODE_SNP_EXTENDED_GUEST_REQUEST => {
@@ -1294,9 +1324,10 @@ impl cpu::Vcpu for MshvVcpu {
 
                                     self.clear_swexit_info1()?;
                                 }
-                                #[expect(clippy::panic, reason = "unsupported GHCB request")]
                                 _ => {
-                                    panic!("GHCB_INFO_NORMAL: Unhandled exit code: {exit_code:0x}")
+                                    return Err(cpu::HypervisorCpuError::RunVcpu(anyhow!(
+                                        "GHCB_INFO_NORMAL: Unhandled exit code: {exit_code:#x}"
+                                    )));
                                 }
                             }
                         }
@@ -1310,8 +1341,11 @@ impl cpu::Vcpu for MshvVcpu {
                                  reason_val={reason_val})"
                             )));
                         }
-                        #[expect(clippy::panic, reason = "unsupported GHCB request")]
-                        _ => panic!("Unsupported VMGEXIT operation: {ghcb_op:0x}"),
+                        _ => {
+                            return Err(cpu::HypervisorCpuError::RunVcpu(anyhow!(
+                                "Unsupported VMGEXIT operation {ghcb_op:#x}"
+                            )));
+                        }
                     }
 
                     Ok(cpu::VmExit::Ignore)
@@ -1652,7 +1686,9 @@ impl MshvVcpu {
             name: hv_register_name_HV_X64_REGISTER_SEV_GHCB_GPA,
             ..Default::default()
         }];
-        self.fd.get_reg(&mut reg_assocs).unwrap();
+        self.fd
+            .get_reg(&mut reg_assocs)
+            .map_err(|e| cpu::HypervisorCpuError::GetRegister(e.into()))?;
         // SAFETY: Accessing a union element from bindgen generated bindings.
         let prev_ghcb_gpa = unsafe { reg_assocs[0].value.reg64 };
 
@@ -1723,6 +1759,13 @@ impl MshvVcpu {
         set_svm_field_u64_ptr!(ghcb, exit_info1, 0);
 
         Ok(cpu::VmExit::Ignore)
+    }
+
+    #[cfg(feature = "sev_snp")]
+    fn ghcb_set_error(&self, exit_info1: u64, exit_info2: u64) {
+        let ghcb = self.ghcb.as_ref().unwrap().0;
+        set_svm_field_u64_ptr!(ghcb, exit_info1, exit_info1);
+        set_svm_field_u64_ptr!(ghcb, exit_info2, exit_info2);
     }
 
     #[cfg(feature = "sev_snp")]
