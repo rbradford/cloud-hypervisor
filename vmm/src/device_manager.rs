@@ -1260,9 +1260,9 @@ fn create_mmio_ranges(
     weights: &[u32],
     alignment: u64,
 ) -> DeviceManagerResult<Vec<RangeInclusive<u64>>> {
-    let total_weight: u32 = weights.iter().sum();
+    let total_weight: u64 = weights.iter().map(|&w| u64::from(w)).sum();
 
-    let pci_segment_mmio_size = (end - start + 1) / (alignment * total_weight as u64) * alignment;
+    let pci_segment_mmio_size = (end - start + 1) / alignment / total_weight * alignment;
 
     let mut mmio_ranges = vec![];
     let mut i = 0;
@@ -7057,6 +7057,28 @@ mod tests {
         // The 3 MiB aperture rounds down to 0 for each of 1024 segments.
         assert_matches!(
             create_mmio_ranges(0x100000, 0x3fffff, 1024, &[1; 1024], 4 << 10),
+            Err(DeviceManagerError::PciSegmentMmioAperture(0))
+        );
+
+        // Large weights summing above u32::MAX must not overflow u32 or u64.
+        assert_matches!(
+            create_mmio_ranges(
+                0x100000,
+                0x3fffff,
+                2,
+                &[4_000_000_000, 4_000_000_000],
+                4 << 10
+            ),
+            Err(DeviceManagerError::PciSegmentMmioAperture(0))
+        );
+        assert_matches!(
+            create_mmio_ranges(
+                1 << 32,
+                (1 << 40) - 1,
+                2,
+                &[4_000_000_000, 4_000_000_000],
+                4 << 30,
+            ),
             Err(DeviceManagerError::PciSegmentMmioAperture(0))
         );
     }
