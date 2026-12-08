@@ -1663,6 +1663,17 @@ impl VirtioDevice for Iommu {
 
     fn reset(&mut self) {
         self.common.reset();
+
+        // No endpoint is attached to a domain after a reset, so remove the
+        // mappings from every backend and forget all domains.
+        for (endpoint, backend) in self.ext_mapping.lock().unwrap().iter_mut() {
+            if let Err(e) = backend.unmap_all() {
+                error!("Failed to remove the mappings of endpoint {endpoint}: {e:?}");
+            }
+        }
+        self.mapping.endpoints.write().unwrap().clear();
+        self.mapping.domains.write().unwrap().clear();
+
         event!("virtio-device", "reset", "id", &self.id);
     }
 }
@@ -1713,7 +1724,7 @@ mod tests {
         VIRTIO_IOMMU_T_MAP, VIRTIO_IOMMU_T_UNMAP, VirtioIommuReqAttach, VirtioIommuReqDetach,
         VirtioIommuReqHead, VirtioIommuReqMap, VirtioIommuReqTail, VirtioIommuReqUnmap,
     };
-    use crate::{DmaRemapping, GuestMemory};
+    use crate::{DmaRemapping, GuestMemory, VirtioDevice};
 
     /// Test stub for VfioDmaMapping.
     struct MockMapping;
@@ -2427,6 +2438,35 @@ mod tests {
             .add_external_mapping(0, Arc::<BypassRecorder>::clone(&backend))
             .unwrap();
         assert_eq!(*backend.maps.lock().unwrap(), [(0x1000, 0x1000, 0x1000)]);
+    }
+
+    #[test]
+    fn reset_detaches_endpoints_and_unmaps_backends() {
+        let mut iommu = new_iommu();
+        iommu.mapping = Arc::new(iommu_mapping(&[(0x1000, 0x4000, 0x1000)]));
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        iommu
+            .add_external_mapping(
+                0,
+                Arc::new(UnmapRecorder {
+                    unmaps: Arc::clone(&calls),
+                    endpoint_id: 0,
+                }),
+            )
+            .unwrap();
+        iommu
+            .ext_mapping
+            .lock()
+            .unwrap()
+            .get_mut(&0)
+            .unwrap()
+            .map(0x1000, 0x4000, 0x1000)
+            .unwrap();
+
+        iommu.reset();
+        assert!(iommu.mapping.endpoints.read().unwrap().is_empty());
+        assert!(iommu.mapping.domains.read().unwrap().is_empty());
+        assert_eq!(*calls.lock().unwrap(), vec![(0, 0x1000, 0x1000)]);
     }
 
     #[test]
