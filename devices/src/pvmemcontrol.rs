@@ -632,9 +632,9 @@ impl PvmemcontrolDevice {
                 self.mlock(addr, length, onfault)
             }
             FunctionCode::Munlock => self.munlock(addr, length),
-            FunctionCode::MprotectNone => self.mprotect(addr, length, libc::PROT_NONE),
-            FunctionCode::MprotectR => self.mprotect(addr, length, libc::PROT_READ),
-            FunctionCode::MprotectW => self.mprotect(addr, length, libc::PROT_WRITE),
+            FunctionCode::MprotectNone | FunctionCode::MprotectR | FunctionCode::MprotectW => {
+                Err(Error::UnknownFunctionCode(func_code as u64))
+            }
             FunctionCode::MprotectRW => {
                 self.mprotect(addr, length, libc::PROT_READ | libc::PROT_WRITE)
             }
@@ -960,5 +960,35 @@ mod tests {
             assert!(data[..8].iter().all(|&b| b == 0), "payload: {data:02x?}");
             assert!(data[12..].iter().all(|&b| b == 0), "padding: {data:02x?}");
         }
+    }
+
+    #[test]
+    fn mprotect_restrictive_codes_return_eopnotsupp() {
+        let page_size = get_page_size() as usize;
+        let mem = GuestMemory::from_ranges(&[(GuestAddress(0), page_size)]).unwrap();
+        let dev = PvmemcontrolDevice::new("test".to_string(), 0.into(), mem.clone());
+
+        for code in [
+            FunctionCode::MprotectNone,
+            FunctionCode::MprotectR,
+            FunctionCode::MprotectW,
+        ] {
+            let resp = dev
+                .handle_request(PvmemcontrolReq {
+                    func_code: (code as u64).into(),
+                    addr: 0u64.into(),
+                    length: (page_size as u64).into(),
+                    arg: 0u64.into(),
+                })
+                .unwrap();
+            assert_eq!(resp.ret_errno.get(), libc::EOPNOTSUPP as u32);
+            assert_eq!(resp.ret_code.get(), code as u32);
+        }
+
+        // Guest page remains readable and writable.
+        mem.memory().write_slice(&[0x5a], GuestAddress(0)).unwrap();
+        let mut buf = [0u8; 1];
+        mem.memory().read_slice(&mut buf, GuestAddress(0)).unwrap();
+        assert_eq!(buf[0], 0x5a);
     }
 }
