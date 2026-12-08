@@ -113,7 +113,11 @@ impl WatchdogEpollHandler {
             last_ping_time.replace(Instant::now());
 
             queue
-                .add_used(desc_chain.memory(), desc_chain.head_index(), desc.len())
+                .add_used(
+                    desc_chain.memory(),
+                    desc_chain.head_index(),
+                    size_of::<u8>() as u32,
+                )
                 .map_err(Error::QueueAddUsed)?;
             used_descs = true;
         }
@@ -472,3 +476,59 @@ impl Snapshottable for Watchdog {
 
 impl Transportable for Watchdog {}
 impl Migratable for Watchdog {}
+
+#[cfg(test)]
+mod tests {
+    use virtio_bindings::virtio_ring::VRING_DESC_F_WRITE;
+    use vm_memory::GuestAddress;
+    use vm_virtio::queue::testing::VirtQueue;
+
+    use super::*;
+
+    struct NoopInterrupt;
+
+    impl VirtioInterrupt for NoopInterrupt {
+        fn trigger(&self, _int_type: VirtioInterruptType) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn test_handler(
+        mem: GuestMemory,
+        queue: Queue,
+        access_platform: Option<Arc<dyn AccessPlatform>>,
+    ) -> WatchdogEpollHandler {
+        let timer_fd = timerfd_create().unwrap();
+        // SAFETY: timerfd_create returned a new owned descriptor.
+        let timer = unsafe { File::from_raw_fd(timer_fd) };
+        WatchdogEpollHandler {
+            mem,
+            queue,
+            interrupt_cb: Arc::new(NoopInterrupt),
+            queue_evt: EventFd::new(libc::EFD_NONBLOCK).unwrap(),
+            kill_evt: EventFd::new(libc::EFD_NONBLOCK).unwrap(),
+            pause_evt: EventFd::new(libc::EFD_NONBLOCK).unwrap(),
+            timer,
+            last_ping_time: Arc::new(Mutex::new(None)),
+            reset_evt: EventFd::new(libc::EFD_NONBLOCK).unwrap(),
+            access_platform,
+        }
+    }
+
+    #[test]
+    fn ping_reports_single_byte_written() {
+        let mem = GuestMemory::from_ranges(&[(GuestAddress(0), 0x10000)]).unwrap();
+        let mem_guard = mem.memory();
+        let guest_queue = VirtQueue::new(GuestAddress(0x1000), &*mem_guard, QUEUE_SIZE);
+        guest_queue.dtable[0].set(0x4000, 8, VRING_DESC_F_WRITE as u16, 0);
+        guest_queue.avail.ring[0].set(0);
+        guest_queue.avail.idx.set(1);
+
+        let mut handler = test_handler(mem.clone(), guest_queue.create_queue(), None);
+        assert!(handler.process_queue().unwrap());
+        assert_eq!(guest_queue.used.idx.get(), 1);
+        let addr = guest_queue.used.ring[0].location;
+        let len = u32::from_le(mem_guard.read_obj::<u32>(GuestAddress(addr.0 + 4)).unwrap());
+        assert_eq!(len, 1);
+    }
+}
