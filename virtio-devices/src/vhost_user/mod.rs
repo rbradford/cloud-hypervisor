@@ -389,6 +389,7 @@ impl<S: VhostUserFrontendReqHandler> VhostUserEpollHandler<S> {
                 // Hold the handle lock from sampling memory until the new backend
                 // takes over, so concurrent notifications reach the right connection.
                 let mut current = self.vu.lock().unwrap();
+                vhost_user.set_enabled_vrings_limit(current.enabled_vrings_limit());
                 vhost_user.reinitialize(
                     self.mem.memory().deref(),
                     &queues,

@@ -77,6 +77,7 @@ pub struct VhostUserHandle {
     acked_features: u64,
     vrings_info: Option<Vec<VringInfo>>,
     queue_indexes: Vec<u16>,
+    enabled_vrings_limit: Option<u16>,
     pub(super) vring_bases: Option<Vec<u64>>,
     pub(super) backend_state: Option<Vec<u8>>,
     mapped_regions: Option<BTreeSet<u64>>,
@@ -401,7 +402,12 @@ impl VhostUserHandle {
             self.queue_indexes.push(*queue_index);
         }
 
-        self.enable_vrings(self.queue_indexes.clone(), true)?;
+        for &queue_index in &self.queue_indexes {
+            let enable = self.is_vring_enabled(queue_index);
+            self.vu
+                .set_vring_enable(queue_index as usize, enable)
+                .map_err(Error::VhostUserSetVringEnable)?;
+        }
 
         if let Some(backend_req_handler) = backend_req_handler {
             self.vu
@@ -412,10 +418,37 @@ impl VhostUserHandle {
         self.vrings_info = Some(vrings_info);
         self.ready = true;
 
-        for (_, _, queue_evt) in queues {
-            queue_evt.write(1).map_err(Error::VhostUserKickVring)?;
+        for (queue_index, _, queue_evt) in queues {
+            if self.is_vring_enabled(*queue_index) {
+                queue_evt.write(1).map_err(Error::VhostUserKickVring)?;
+            }
         }
 
+        Ok(())
+    }
+
+    fn is_vring_enabled(&self, queue_index: u16) -> bool {
+        self.enabled_vrings_limit
+            .is_none_or(|limit| queue_index < limit)
+    }
+
+    pub fn set_enabled_vrings_limit(&mut self, limit: Option<u16>) {
+        self.enabled_vrings_limit = limit;
+    }
+
+    pub fn enabled_vrings_limit(&self) -> Option<u16> {
+        self.enabled_vrings_limit
+    }
+
+    pub fn apply_enabled_vrings_limit(&mut self, limit: u16) -> Result<()> {
+        if self.ready {
+            for &queue_index in &self.queue_indexes {
+                self.vu
+                    .set_vring_enable(queue_index as usize, queue_index < limit)
+                    .map_err(Error::VhostUserSetVringEnable)?;
+            }
+        }
+        self.enabled_vrings_limit = Some(limit);
         Ok(())
     }
 
@@ -624,6 +657,7 @@ impl VhostUserHandle {
                 acked_features: 0,
                 vrings_info: None,
                 queue_indexes: Vec::new(),
+                enabled_vrings_limit: None,
                 vring_bases: None,
                 backend_state: None,
                 mapped_regions: None,
@@ -685,6 +719,7 @@ impl VhostUserHandle {
                         acked_features: 0,
                         vrings_info: None,
                         queue_indexes: Vec::new(),
+                        enabled_vrings_limit: None,
                         vring_bases: None,
                         backend_state: None,
                         mapped_regions: None,
@@ -787,7 +822,13 @@ impl VhostUserHandle {
 
     fn resume_vrings(&mut self) -> Result<()> {
         if self.ready {
-            self.enable_vrings(self.queue_indexes.clone(), true)?;
+            let active: Vec<u16> = self
+                .queue_indexes
+                .iter()
+                .copied()
+                .filter(|&idx| self.is_vring_enabled(idx))
+                .collect();
+            self.enable_vrings(active, true)?;
         }
 
         Ok(())
@@ -1114,6 +1155,7 @@ mod tests {
             acked_features: 0,
             vrings_info: None,
             queue_indexes: Vec::new(),
+            enabled_vrings_limit: None,
             vring_bases: None,
             backend_state: None,
             mapped_regions: None,

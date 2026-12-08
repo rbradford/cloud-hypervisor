@@ -107,12 +107,15 @@ fn is_tolerated_ctrl_command(ctrl_hdr: ControlHeader) -> bool {
     }
 }
 
+type SetQueuePairsCb = Box<dyn FnMut(u16) -> bool + Send>;
+
 pub struct CtrlQueue {
     pub taps: Vec<Tap>,
     pub announce_pending: Arc<AtomicBool>,
     pub max_virtqueue_pairs: u16,
     pub curr_queue_pairs: Arc<AtomicU16>,
     pub acked_features: u64,
+    set_queue_pairs: Option<SetQueuePairsCb>,
 }
 
 impl CtrlQueue {
@@ -129,7 +132,14 @@ impl CtrlQueue {
             max_virtqueue_pairs,
             curr_queue_pairs,
             acked_features,
+            set_queue_pairs: None,
         }
+    }
+
+    #[must_use]
+    pub fn with_set_queue_pairs(mut self, f: impl FnMut(u16) -> bool + Send + 'static) -> Self {
+        self.set_queue_pairs = Some(Box::new(f));
+        self
     }
 
     fn execute_command<M: GuestMemoryBackend>(
@@ -164,14 +174,19 @@ impl CtrlQueue {
                     false
                 } else {
                     info!("Number of MQ pairs requested: {queue_pairs}");
-                    associate_taps(&self.taps, queue_pairs.into())
-                        .inspect(|()| {
-                            self.curr_queue_pairs.store(queue_pairs, Ordering::Release);
-                        })
-                        .inspect_err(|e| {
-                            error!("Error setting the number of tap queues: {e}");
-                        })
-                        .is_ok()
+                    let ok = if let Some(cb) = self.set_queue_pairs.as_mut() {
+                        cb(queue_pairs)
+                    } else {
+                        associate_taps(&self.taps, queue_pairs.into())
+                            .inspect_err(|e| {
+                                error!("Error setting the number of tap queues: {e}");
+                            })
+                            .is_ok()
+                    };
+                    if ok {
+                        self.curr_queue_pairs.store(queue_pairs, Ordering::Release);
+                    }
+                    ok
                 }
             }
             VIRTIO_NET_CTRL_GUEST_OFFLOADS => {

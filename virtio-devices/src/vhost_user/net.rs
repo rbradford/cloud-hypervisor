@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use log::{error, info};
 use net_util::{CtrlQueue, MacAddr, VirtioNetConfig};
 use seccompiler::SeccompAction;
+use serde::{Deserialize, Serialize};
 use vhost::vhost_user::message::{VhostUserConfigFlags, VhostUserProtocolFeatures};
 use vhost::vhost_user::{FrontendReqHandler, VhostUserFrontend, VhostUserFrontendReqHandler};
 use virtio_bindings::virtio_net::{
@@ -39,7 +40,13 @@ use crate::{
 
 const DEFAULT_QUEUE_NUMBER: u16 = 2;
 
-pub type State = VhostUserState<VirtioNetConfig>;
+#[derive(Default, Serialize, Deserialize)]
+pub struct State {
+    #[serde(flatten)]
+    pub common: VhostUserState<VirtioNetConfig>,
+    #[serde(default)]
+    pub curr_queue_pairs: Option<u16>,
+}
 
 struct BackendReqHandler {}
 impl VhostUserFrontendReqHandler for BackendReqHandler {}
@@ -48,6 +55,7 @@ pub struct Net {
     vu_common: VhostUserCommon,
     id: String,
     config: VirtioNetConfig,
+    curr_queue_pairs: Arc<AtomicU16>,
     seccomp_action: SeccompAction,
     exit_evt: EventFd,
     announce: AnnouncementState,
@@ -103,35 +111,44 @@ impl Net {
             acked_protocol_features,
             vu_num_queues,
             config,
+            curr_queue_pairs,
             paused,
             vring_bases,
             announce_pending,
         ) = if let Some(state) = state {
             info!("Restoring vhost-user-net {id}");
 
-            vu.set_protocol_features(state.acked_protocol_features, postcopy_handler.is_some())?;
+            let curr_queue_pairs = state
+                .curr_queue_pairs
+                .unwrap_or((state.common.vu_num_queues / 2).max(1));
 
-            vu.restore_state(&state)?;
+            vu.set_protocol_features(
+                state.common.acked_protocol_features,
+                postcopy_handler.is_some(),
+            )?;
+
+            vu.restore_state(&state.common)?;
 
             // If the control queue feature has been negotiated, let's
             // increase the number of queues.
-            if state.acked_features & (1 << VIRTIO_NET_F_CTRL_VQ) != 0 {
+            if state.common.acked_features & (1 << VIRTIO_NET_F_CTRL_VQ) != 0 {
                 num_queues = num_queues.checked_add(1).ok_or(Error::BadQueueNum)?;
             }
 
             // Always set the announcement pending if the device was restored and
             // VIRTIO_NET_F_GUEST_ANNOUNCE was negotiated, to make sure the device announces itself.
             let announce_pending =
-                (state.acked_features & (1u64 << VIRTIO_NET_F_GUEST_ANNOUNCE)) != 0;
+                (state.common.acked_features & (1u64 << VIRTIO_NET_F_GUEST_ANNOUNCE)) != 0;
 
             (
-                state.avail_features,
-                state.acked_features,
-                state.acked_protocol_features,
-                state.vu_num_queues,
-                state.config,
+                state.common.avail_features,
+                state.common.acked_features,
+                state.common.acked_protocol_features,
+                state.common.vu_num_queues,
+                state.common.config,
+                curr_queue_pairs,
                 true,
-                state.vring_bases,
+                state.common.vring_bases,
                 announce_pending,
             )
         } else {
@@ -254,6 +271,7 @@ impl Net {
                 acked_protocol_features,
                 vu_num_queues,
                 config,
+                1,
                 false,
                 None,
                 false,
@@ -285,6 +303,7 @@ impl Net {
                 ..VhostUserCommon::new(virtio_common)
             },
             config,
+            curr_queue_pairs: Arc::new(AtomicU16::new(curr_queue_pairs)),
             seccomp_action,
             exit_evt,
             announce: AnnouncementState::new(announce_pending).map_err(Error::CreateEventFd)?,
@@ -292,7 +311,10 @@ impl Net {
     }
 
     fn state(&self) -> result::Result<State, MigratableError> {
-        self.vu_common.state(self.config)
+        Ok(State {
+            common: self.vu_common.state(self.config)?,
+            curr_queue_pairs: Some(self.curr_queue_pairs.load(Ordering::Acquire)),
+        })
     }
 
     /// Compute the guest-visible virtio-net status field.
@@ -365,16 +387,16 @@ impl VirtioDevice for Net {
             .vu_common
             .virtio_common
             .feature_acked(VIRTIO_RING_F_EVENT_IDX.into());
-        let ctrl_queue_index = if self
+        let mq_acked = self
             .vu_common
             .virtio_common
-            .feature_acked(VIRTIO_NET_F_MQ.into())
-        {
+            .feature_acked(VIRTIO_NET_F_MQ.into());
+        let ctrl_queue_index = if mq_acked {
             self.vu_common.vu_num_queues
         } else {
             DEFAULT_QUEUE_NUMBER
         };
-        if self
+        let ctrl_queue = if self
             .vu_common
             .virtio_common
             .feature_acked(VIRTIO_NET_F_CTRL_VQ.into())
@@ -382,61 +404,28 @@ impl VirtioDevice for Net {
                 .iter()
                 .position(|(index, _, _)| *index == ctrl_queue_index)
         {
-            let (ctrl_queue_index, mut ctrl_queue, ctrl_queue_evt) = queues.remove(position);
+            Some(queues.remove(position))
+        } else {
+            None
+        };
 
-            ctrl_queue.set_event_idx(event_idx);
-
-            let (kill_evt, pause_evt) = self.vu_common.virtio_common.dup_eventfds()?;
-
-            let announce_ops = VirtioNetGuestAnnounceOps::new(
-                Arc::clone(&interrupt_cb),
-                self.vu_common
-                    .virtio_common
-                    .feature_acked(VIRTIO_NET_F_GUEST_ANNOUNCE.into()),
-                &self.announce,
-            );
-
-            let announcer = Announcer::new(
-                &self.announce,
-                vec![Box::new(announce_ops) as Box<dyn AnnounceOps>].into_boxed_slice(),
-            );
-
-            let mut ctrl_handler = NetCtrlEpollHandler {
-                mem: mem.clone(),
-                kill_evt,
-                pause_evt,
-                ctrl_q: CtrlQueue::new(
-                    Vec::new(),
-                    Arc::clone(&self.announce.pending),
-                    self.config
-                        .max_virtqueue_pairs
-                        .min((queues.len() / 2) as u16),
-                    Arc::new(AtomicU16::new(1)),
-                    self.vu_common.virtio_common.acked_features,
-                ),
-                queue: ctrl_queue,
-                queue_evt: ctrl_queue_evt,
-                access_platform: None,
-                interrupt_cb: Arc::clone(&interrupt_cb),
-                queue_index: ctrl_queue_index,
-                announce_evt: self
-                    .announce
-                    .evt
-                    .try_clone()
-                    .map_err(ActivateError::CloneEventFd)?,
-                announce_retry_timer: TimerFd::new().map_err(ActivateError::CreateTimerFd)?,
-                announcer,
-            };
-
-            self.vu_common.virtio_common.spawn_worker(
-                &format!("{}_ctrl", self.id),
-                &self.seccomp_action,
-                Thread::VirtioVhostNetCtl,
-                &self.exit_evt,
-                Arc::clone(&device_status),
-                Arc::clone(&interrupt_cb),
-                move |pause_common| ctrl_handler.run_ctrl(pause_common),
-            )?;
+        let max_active_pairs = if mq_acked {
+            self.config
+                .max_virtqueue_pairs
+                .min((queues.len() / 2) as u16)
+        } else {
+            1
+        };
+        let curr_queue_pairs = self
+            .curr_queue_pairs
+            .load(Ordering::Acquire)
+            .clamp(1, max_active_pairs.max(1));
+        self.curr_queue_pairs
+            .store(curr_queue_pairs, Ordering::Release);
+        if let Some(vu) = &self.vu_common.vu {
+            vu.lock()
+                .unwrap()
+                .set_enabled_vrings_limit(Some(curr_queue_pairs * 2));
         }
 
         let backend_req_handler: Option<FrontendReqHandler<BackendReqHandler>> = None;
@@ -446,7 +435,7 @@ impl VirtioDevice for Net {
         let (kill_evt, pause_evt) = self.vu_common.virtio_common.dup_eventfds()?;
 
         let mut handler = self.vu_common.activate(
-            mem,
+            mem.clone(),
             &queues,
             Arc::clone(&interrupt_cb),
             self.vu_common.virtio_common.acked_features,
@@ -466,6 +455,86 @@ impl VirtioDevice for Net {
             move |pause_common| handler.run(pause_common),
         )?;
 
+        if let Some((ctrl_queue_index, mut ctrl_queue, ctrl_queue_evt)) = ctrl_queue {
+            ctrl_queue.set_event_idx(event_idx);
+
+            let (kill_evt, pause_evt) = self.vu_common.virtio_common.dup_eventfds()?;
+
+            let announce_ops = VirtioNetGuestAnnounceOps::new(
+                Arc::clone(&interrupt_cb),
+                self.vu_common
+                    .virtio_common
+                    .feature_acked(VIRTIO_NET_F_GUEST_ANNOUNCE.into()),
+                &self.announce,
+            );
+
+            let announcer = Announcer::new(
+                &self.announce,
+                vec![Box::new(announce_ops) as Box<dyn AnnounceOps>].into_boxed_slice(),
+            );
+
+            let vu = self.vu_common.vu.as_ref().map(Arc::clone);
+            let disconnected = Arc::clone(&self.vu_common.disconnected);
+            let socket_path = self.vu_common.socket_path.clone();
+            let ctrl_q = CtrlQueue::new(
+                Vec::new(),
+                Arc::clone(&self.announce.pending),
+                max_active_pairs,
+                Arc::clone(&self.curr_queue_pairs),
+                self.vu_common.virtio_common.acked_features,
+            )
+            .with_set_queue_pairs(move |queue_pairs| {
+                let Some(vu) = &vu else {
+                    return false;
+                };
+                let mut vu = vu.lock().unwrap();
+                if disconnected.load(Ordering::Relaxed) {
+                    return false;
+                }
+                match vu.apply_enabled_vrings_limit(queue_pairs * 2) {
+                    Ok(()) => true,
+                    Err(e) => {
+                        if e.is_transport_lost() {
+                            disconnected.store(true, Ordering::Relaxed);
+                        }
+                        error!(
+                            "Failed updating vhost-user-net vring enable state for socket {socket_path}: {e}"
+                        );
+                        false
+                    }
+                }
+            });
+
+            let mut ctrl_handler = NetCtrlEpollHandler {
+                mem,
+                kill_evt,
+                pause_evt,
+                ctrl_q,
+                queue: ctrl_queue,
+                queue_evt: ctrl_queue_evt,
+                access_platform: None,
+                interrupt_cb: Arc::clone(&interrupt_cb),
+                queue_index: ctrl_queue_index,
+                announce_evt: self
+                    .announce
+                    .evt
+                    .try_clone()
+                    .map_err(ActivateError::CloneEventFd)?,
+                announce_retry_timer: TimerFd::new().map_err(ActivateError::CreateTimerFd)?,
+                announcer,
+            };
+
+            self.vu_common.spawn_worker(
+                &format!("{}_ctrl", self.id),
+                &self.seccomp_action,
+                Thread::VirtioVhostNetCtl,
+                &self.exit_evt,
+                Arc::clone(&device_status),
+                Arc::clone(&interrupt_cb),
+                move |pause_common| ctrl_handler.run_ctrl(pause_common),
+            )?;
+        }
+
         self.announce.notify(
             self.vu_common
                 .virtio_common
@@ -477,6 +546,7 @@ impl VirtioDevice for Net {
 
     fn reset(&mut self) {
         self.vu_common.reset(&self.id);
+        self.curr_queue_pairs.store(1, Ordering::Release);
         self.announce.reset();
     }
 
@@ -570,6 +640,7 @@ mod tests {
             vu_common: VhostUserCommon::new(virtio_common),
             id: "test-vu-net".to_string(),
             config: VirtioNetConfig::default(),
+            curr_queue_pairs: Arc::new(AtomicU16::new(1)),
             seccomp_action: SeccompAction::Allow,
             exit_evt: EventFd::new(libc::EFD_NONBLOCK).unwrap(),
             announce: AnnouncementState::new(false).map_err(Error::CreateEventFd)?,
@@ -744,5 +815,239 @@ mod tests {
             drop(net);
             assert_eq!(backend.join().unwrap(), expected_data_queues);
         }
+    }
+
+    #[test]
+    fn test_vq_pairs_set_and_pause_resume_vring_enable() {
+        use std::io::{Read, Write};
+        use std::os::unix::net::{UnixListener, UnixStream};
+        use std::sync::atomic::AtomicU8;
+        use std::time::Duration;
+        use std::{mem, thread};
+
+        use vhost::vhost_user::message::{
+            FrontendReq, VhostUserHeaderFlag, VhostUserVirtioFeatures,
+        };
+        use virtio_bindings::virtio_net::{
+            VIRTIO_NET_CTRL_MQ, VIRTIO_NET_CTRL_MQ_VQ_PAIRS_SET, VIRTIO_NET_OK,
+        };
+        use virtio_bindings::virtio_ring::{VRING_DESC_F_NEXT, VRING_DESC_F_WRITE};
+        use virtio_queue::Queue;
+        use vm_memory::{Bytes, FileOffset, GuestAddress, GuestAddressSpace};
+        use vm_virtio::queue::testing::VirtQueue as GuestQ;
+        use vmm_sys_util::tempdir::TempDir;
+        use vmm_sys_util::tempfile::TempFile;
+
+        use crate::GuestMemory;
+        use crate::vsock::tests::NoopVirtioInterrupt;
+
+        // Legacy snapshots without curr_queue_pairs must still deserialize.
+        let legacy_snap =
+            Snapshot::new_from_state(&VhostUserState::<VirtioNetConfig>::default()).unwrap();
+        let decoded: State = legacy_snap.to_state().unwrap();
+        assert_eq!(decoded.curr_queue_pairs, None);
+
+        fn read_req(stream: &mut UnixStream) -> Option<(u32, Vec<u8>)> {
+            let mut hdr = [0u8; 12];
+            if stream.read_exact(&mut hdr).is_err() {
+                return None;
+            }
+            let req = u32::from_ne_bytes(*hdr[0..4].as_array().unwrap());
+            let size = u32::from_ne_bytes(*hdr[8..12].as_array().unwrap()) as usize;
+            let mut payload = vec![0u8; size];
+            stream.read_exact(&mut payload).unwrap();
+            Some((req, payload))
+        }
+
+        fn write_reply(stream: &mut UnixStream, req: FrontendReq, value: u64) {
+            let mut reply = Vec::with_capacity(20);
+            reply.extend_from_slice(&u32::from(req).to_ne_bytes());
+            reply.extend_from_slice(&(VhostUserHeaderFlag::REPLY.bits() | 1).to_ne_bytes());
+            reply.extend_from_slice(&8u32.to_ne_bytes());
+            reply.extend_from_slice(&value.to_ne_bytes());
+            stream.write_all(&reply).unwrap();
+        }
+
+        let dir = TempDir::new_with_prefix("/tmp/vhost-user-net-mq-").unwrap();
+        let socket_path = dir.as_path().join("backend.sock");
+        let listener = UnixListener::bind(&socket_path).unwrap();
+        let features = (1u64 << VIRTIO_NET_F_CTRL_VQ)
+            | (1u64 << VIRTIO_NET_F_MQ)
+            | VhostUserVirtioFeatures::PROTOCOL_FEATURES.bits();
+        let proto = VhostUserProtocolFeatures::MQ.bits();
+        let enables: Arc<Mutex<Vec<(u32, u32)>>> = Arc::new(Mutex::new(Vec::new()));
+        let enables_backend = Arc::clone(&enables);
+
+        let backend = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            while let Some((req, payload)) = read_req(&mut stream) {
+                match req {
+                    x if x == u32::from(FrontendReq::GET_FEATURES) => {
+                        write_reply(&mut stream, FrontendReq::GET_FEATURES, features);
+                    }
+                    x if x == u32::from(FrontendReq::GET_PROTOCOL_FEATURES) => {
+                        write_reply(&mut stream, FrontendReq::GET_PROTOCOL_FEATURES, proto);
+                    }
+                    x if x == u32::from(FrontendReq::GET_QUEUE_NUM) => {
+                        write_reply(&mut stream, FrontendReq::GET_QUEUE_NUM, 4);
+                    }
+                    x if x == u32::from(FrontendReq::SET_VRING_ENABLE) => {
+                        let idx = u32::from_ne_bytes(*payload[0..4].as_array().unwrap());
+                        let num = u32::from_ne_bytes(*payload[4..8].as_array().unwrap());
+                        enables_backend.lock().unwrap().push((idx, num));
+                    }
+                    x if x == u32::from(FrontendReq::GET_VRING_BASE) => {
+                        let idx = u32::from_ne_bytes(*payload[0..4].as_array().unwrap());
+                        write_reply(&mut stream, FrontendReq::GET_VRING_BASE, u64::from(idx));
+                    }
+                    _ => {}
+                }
+            }
+        });
+
+        let mut mac = None;
+        let mut net = Net::new(
+            "net0".to_string(),
+            &mut mac,
+            None,
+            VhostUserConfig {
+                socket: socket_path.to_str().unwrap().to_string(),
+                num_queues: 4,
+                queue_size: 16,
+            },
+            false,
+            SeccompAction::Allow,
+            EventFd::new(libc::EFD_NONBLOCK).unwrap(),
+            false,
+            None,
+            None,
+            false,
+            false,
+            false,
+        )
+        .unwrap();
+        net.ack_features((1u64 << VIRTIO_NET_F_CTRL_VQ) | (1u64 << VIRTIO_NET_F_MQ));
+
+        let backing = TempFile::new().unwrap();
+        let file = backing.as_file().try_clone().unwrap();
+        file.set_len(0x10000).unwrap();
+        let mem = GuestMemory::from_ranges_with_files(&[(
+            GuestAddress(0),
+            0x10000,
+            Some(FileOffset::new(file, 0)),
+        )])
+        .unwrap();
+
+        let mut queues = Vec::new();
+        for idx in 0..4u16 {
+            let mut q = Queue::new(16).unwrap();
+            q.set_size(16);
+            q.set_desc_table_address(Some(0x0), Some(0));
+            q.set_avail_ring_address(Some(0x100), Some(0));
+            q.set_used_ring_address(Some(0x200), Some(0));
+            q.set_ready(true);
+            queues.push((idx, q, EventFd::new(libc::EFD_NONBLOCK).unwrap()));
+        }
+
+        let ctrl_mem = mem.memory();
+        let guest_ctrl = GuestQ::new(GuestAddress(0x2000), &*ctrl_mem, 8);
+        let ctrl_q = guest_ctrl.create_queue();
+        let ctrl_evt = EventFd::new(libc::EFD_NONBLOCK).unwrap();
+        queues.push((4, ctrl_q, ctrl_evt.try_clone().unwrap()));
+
+        net.activate(ActivationContext {
+            mem: mem.clone(),
+            interrupt_cb: Arc::new(NoopVirtioInterrupt {}),
+            queues,
+            device_status: Arc::new(AtomicU8::new(0)),
+            restoring: false,
+        })
+        .unwrap();
+
+        // Wait for initial SET_VRING_ENABLE calls: only pair 0 enabled.
+        for _ in 0..100 {
+            if enables.lock().unwrap().len() >= 4 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            mem::take(&mut *enables.lock().unwrap()),
+            vec![(0, 1), (1, 1), (2, 0), (3, 0)]
+        );
+
+        // Send VQ_PAIRS_SET = 2, then back to 1.
+        let next = u16::try_from(VRING_DESC_F_NEXT).unwrap();
+        let write = u16::try_from(VRING_DESC_F_WRITE).unwrap();
+        for (slot, (pairs, expected)) in [
+            (2u16, vec![(0, 1), (1, 1), (2, 1), (3, 1)]),
+            (1u16, vec![(0, 1), (1, 1), (2, 0), (3, 0)]),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let hdr = [
+                VIRTIO_NET_CTRL_MQ as u8,
+                VIRTIO_NET_CTRL_MQ_VQ_PAIRS_SET as u8,
+            ];
+            ctrl_mem.write_slice(&hdr, GuestAddress(0x5000)).unwrap();
+            ctrl_mem
+                .write_slice(&pairs.to_le_bytes(), GuestAddress(0x5100))
+                .unwrap();
+            ctrl_mem
+                .write_slice(&[0xffu8], GuestAddress(0x5200))
+                .unwrap();
+            guest_ctrl.dtable[0].set(0x5000, 2, next, 1);
+            guest_ctrl.dtable[1].set(0x5100, 2, next, 2);
+            guest_ctrl.dtable[2].set(0x5200, 1, write, 0);
+            guest_ctrl.avail.ring[slot].set(0);
+            guest_ctrl.avail.idx.set((slot + 1) as u16);
+            ctrl_evt.write(1).unwrap();
+
+            for _ in 0..100 {
+                if guest_ctrl.used.idx.get() == (slot + 1) as u16
+                    && enables.lock().unwrap().len() >= 4
+                {
+                    break;
+                }
+                thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(
+                ctrl_mem.read_obj::<u8>(GuestAddress(0x5200)).unwrap(),
+                VIRTIO_NET_OK as u8
+            );
+            assert_eq!(mem::take(&mut *enables.lock().unwrap()), expected);
+            assert_eq!(net.curr_queue_pairs.load(Ordering::Acquire), pairs);
+        }
+
+        // Pause disables all vrings and resume must re-enable only pair 0.
+        net.pause().unwrap();
+        for _ in 0..100 {
+            if enables.lock().unwrap().len() >= 4 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            mem::take(&mut *enables.lock().unwrap()),
+            vec![(0, 0), (1, 0), (2, 0), (3, 0)]
+        );
+
+        net.resume().unwrap();
+        for _ in 0..100 {
+            if enables.lock().unwrap().len() >= 2 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(
+            mem::take(&mut *enables.lock().unwrap()),
+            vec![(0, 1), (1, 1)]
+        );
+
+        drop(ctrl_mem);
+        net.reset();
+        drop(net);
+        backend.join().unwrap();
     }
 }
