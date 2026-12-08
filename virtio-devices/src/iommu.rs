@@ -16,7 +16,7 @@ use seccompiler::SeccompAction;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use virtio_queue::{DescriptorChain, Queue, QueueT};
-use vm_device::dma_mapping::{ExternalDmaMapping, ExternalDmaMappingError};
+use vm_device::dma_mapping::{DmaMapFlags, ExternalDmaMapping, ExternalDmaMappingError};
 use vm_device::interrupt::{InterruptRemapping, MsiIrqSourceConfig};
 use vm_memory::{
     Address, Bytes, GuestAddress, GuestAddressSpace, GuestMemoryBackend, GuestMemoryError,
@@ -366,8 +366,9 @@ impl ExternalMapping {
         iova: u64,
         gpa: u64,
         size: u64,
+        flags: DmaMapFlags,
     ) -> result::Result<(), ExternalDmaMappingError> {
-        self.backend.map(iova, gpa, size)?;
+        self.backend.map_with_flags(iova, gpa, size, flags)?;
         self.ranges.insert(iova, size);
         Ok(())
     }
@@ -397,9 +398,10 @@ impl ExternalMapping {
         &mut self,
         guest_memory: &GuestMemory,
     ) -> result::Result<(), ExternalDmaMappingError> {
+        let flags = DmaMapFlags::READ | DmaMapFlags::WRITE;
         for region in guest_memory.memory().iter() {
             let gpa = region.start_addr().raw_value();
-            self.map(gpa, gpa, region.len())?;
+            self.map(gpa, gpa, region.len(), flags)?;
         }
         Ok(())
     }
@@ -567,6 +569,9 @@ impl Request {
                     if (req.flags & !VIRTIO_IOMMU_MAP_F_MASK) != 0 {
                         return Err(Error::InvalidMapRequest);
                     }
+                    let Some(dma_flags) = backend_flags(req.flags) else {
+                        return Err(Error::InvalidMapRequest);
+                    };
 
                     // MMIO mappings need VIRTIO_IOMMU_F_MMIO.
                     if req.flags & VIRTIO_IOMMU_MAP_F_MMIO != 0
@@ -581,7 +586,7 @@ impl Request {
                         return Err(Error::InvalidMapRequestRange);
                     }
 
-                    mapping.map_domain(&req, ext_mapping)?;
+                    mapping.map_domain(&req, dma_flags, ext_mapping)?;
                 }
                 VIRTIO_IOMMU_T_UNMAP => {
                     if desc_size_left != size_of::<VirtioIommuReqUnmap>() {
@@ -824,6 +829,17 @@ impl Mapping {
     }
 }
 
+fn backend_flags(map_flags: u32) -> Option<DmaMapFlags> {
+    let mut flags = DmaMapFlags::empty();
+    if map_flags & VIRTIO_IOMMU_MAP_F_READ != 0 {
+        flags |= DmaMapFlags::READ;
+    }
+    if map_flags & VIRTIO_IOMMU_MAP_F_WRITE != 0 {
+        flags |= DmaMapFlags::WRITE;
+    }
+    (!flags.is_empty()).then_some(flags)
+}
+
 #[derive(Clone, Debug)]
 struct Domain {
     mappings: BTreeMap<u64, Mapping>,
@@ -968,10 +984,12 @@ impl IommuMapping {
                     .unwrap()
                     .get(&domain_id)
                     .map_or(Ok(()), |domain| {
-                        domain
-                            .mappings
-                            .iter()
-                            .try_for_each(|(&iova, m)| ext_map.map(iova, m.gpa, m.size))
+                        domain.mappings.iter().try_for_each(|(&iova, m)| {
+                            match backend_flags(m.flags) {
+                                Some(flags) => ext_map.map(iova, m.gpa, m.size, flags),
+                                None => Ok(()),
+                            }
+                        })
                     })
             };
             if let Err(e) = result {
@@ -1052,6 +1070,7 @@ impl IommuMapping {
     fn map_domain(
         &self,
         req: &VirtioIommuReqMap,
+        dma_flags: DmaMapFlags,
         ext_mapping: &mut ExternalMappings,
     ) -> result::Result<(), Error> {
         let domain_id = req.domain;
@@ -1103,7 +1122,7 @@ impl IommuMapping {
         // mapping is done on a per-container level, not a per-domain level
         for endpoint_id in endpoint_ids {
             if let Some(ext_map) = ext_mapping.get_mut(&endpoint_id) {
-                if let Err(e) = ext_map.map(req.virt_start, req.phys_start, size) {
+                if let Err(e) = ext_map.map(req.virt_start, req.phys_start, size, dma_flags) {
                     rollback(&mapped, ext_mapping);
                     return Err(Error::ExternalMapping(e));
                 }
@@ -1756,7 +1775,7 @@ mod tests {
     use seccompiler::SeccompAction;
     use virtio_bindings::virtio_ring::{VRING_DESC_F_NEXT, VRING_DESC_F_WRITE};
     use virtio_queue::QueueT;
-    use vm_device::dma_mapping::{ExternalDmaMapping, ExternalDmaMappingError};
+    use vm_device::dma_mapping::{DmaMapFlags, ExternalDmaMapping, ExternalDmaMappingError};
     use vm_memory::{Bytes, GuestAddress, GuestAddressSpace};
     use vm_virtio::AccessType;
     use vm_virtio::queue::testing::VirtQueue;
@@ -1945,6 +1964,103 @@ mod tests {
         );
     }
 
+    #[test]
+    fn map_and_attach_pass_permissions_to_backends() {
+        struct FlagsRecorder {
+            id: u32,
+            calls: Arc<Mutex<Vec<(u32, u64, DmaMapFlags)>>>,
+        }
+
+        impl ExternalDmaMapping for FlagsRecorder {
+            fn map(
+                &self,
+                _iova: u64,
+                _gpa: u64,
+                _size: u64,
+            ) -> Result<(), ExternalDmaMappingError> {
+                unreachable!()
+            }
+
+            fn map_with_flags(
+                &self,
+                iova: u64,
+                _gpa: u64,
+                _size: u64,
+                flags: DmaMapFlags,
+            ) -> Result<(), ExternalDmaMappingError> {
+                self.calls.lock().unwrap().push((self.id, iova, flags));
+                Ok(())
+            }
+
+            fn unmap(&self, _iova: u64, _size: u64) -> Result<(), ExternalDmaMappingError> {
+                Ok(())
+            }
+        }
+
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let mapping = Arc::new(iommu_mapping(&[]));
+        let mut backends: ExternalMappings = [0, 7]
+            .into_iter()
+            .map(|id| {
+                (
+                    id,
+                    ExternalMapping::new(Arc::new(FlagsRecorder {
+                        id,
+                        calls: Arc::clone(&calls),
+                    })),
+                )
+            })
+            .collect();
+
+        for flags in [0, super::VIRTIO_IOMMU_MAP_F_MMIO] {
+            let request = VirtioIommuReqMap {
+                domain: 0,
+                virt_start: 0x1000,
+                virt_end: 0x1fff,
+                phys_start: 0x4000,
+                flags,
+            };
+            let (_, status) = process_request(VIRTIO_IOMMU_T_MAP, request, &mapping, &mut backends);
+            assert_eq!(status, VIRTIO_IOMMU_S_INVAL);
+        }
+
+        for (virt_start, flags) in [
+            (0x1000, super::VIRTIO_IOMMU_MAP_F_READ),
+            (0x2000, super::VIRTIO_IOMMU_MAP_F_WRITE),
+            (0x3000, Mapping::unrestricted_flags()),
+        ] {
+            let request = VirtioIommuReqMap {
+                domain: 0,
+                virt_start,
+                virt_end: virt_start + 0xfff,
+                phys_start: virt_start,
+                flags,
+            };
+            let (_, status) = process_request(VIRTIO_IOMMU_T_MAP, request, &mapping, &mut backends);
+            assert_eq!(status, VIRTIO_IOMMU_S_OK);
+        }
+
+        let attach = VirtioIommuReqAttach {
+            domain: 0,
+            endpoint: 7,
+            ..Default::default()
+        };
+        let (_, status) = process_request(VIRTIO_IOMMU_T_ATTACH, attach, &mapping, &mut backends);
+        assert_eq!(status, VIRTIO_IOMMU_S_OK);
+
+        assert_eq!(
+            *calls.lock().unwrap(),
+            vec![
+                (0, 0x1000, DmaMapFlags::READ),
+                (0, 0x2000, DmaMapFlags::WRITE),
+                (0, 0x3000, DmaMapFlags::all()),
+                (7, 0x1000, DmaMapFlags::READ),
+                (7, 0x2000, DmaMapFlags::WRITE),
+                (7, 0x3000, DmaMapFlags::all()),
+            ]
+        );
+    }
+
     const TAIL_LEN: usize = size_of::<VirtioIommuReqTail>();
     const INITIAL_STATUS: u8 = 0xa5;
 
@@ -2130,6 +2246,16 @@ mod tests {
                 size,
                 source: io::Error::from_raw_os_error(libc::EIO).into(),
             })
+        }
+
+        fn map_with_flags(
+            &self,
+            iova: u64,
+            gpa: u64,
+            size: u64,
+            _flags: DmaMapFlags,
+        ) -> Result<(), ExternalDmaMappingError> {
+            self.map(iova, gpa, size)
         }
 
         fn unmap(&self, iova: u64, size: u64) -> Result<(), ExternalDmaMappingError> {
@@ -2658,7 +2784,7 @@ mod tests {
             .unwrap()
             .get_mut(&0)
             .unwrap()
-            .map(0x1000, 0x4000, 0x1000)
+            .map(0x1000, 0x4000, 0x1000, DmaMapFlags::all())
             .unwrap();
 
         iommu.reset();
@@ -2873,7 +2999,9 @@ mod tests {
                 unmaps: Arc::clone(&calls),
                 endpoint_id,
             }));
-            backend.map(0x1000, 0x4000, size).unwrap();
+            backend
+                .map(0x1000, 0x4000, size, DmaMapFlags::all())
+                .unwrap();
             backends.insert(endpoint_id, backend);
         }
 
