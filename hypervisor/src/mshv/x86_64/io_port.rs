@@ -23,6 +23,14 @@ use crate::cpu;
 use crate::mshv::MshvVcpu;
 use crate::mshv::emulator::MshvEmulatorContext;
 
+fn merge_io_in_rax(rax: u64, data: [u8; 4], len: usize) -> u64 {
+    match len {
+        1 => (rax & !0xff) | u64::from(data[0]),
+        2 => (rax & !0xffff) | u64::from(u16::from_le_bytes([data[0], data[1]])),
+        _ => u64::from(u32::from_le_bytes(data)),
+    }
+}
+
 impl MshvVcpu {
     #[cfg(target_arch = "x86_64")]
     fn io_port_access_len(info: &hv_x64_io_port_intercept_message) -> cpu::Result<usize> {
@@ -97,12 +105,7 @@ impl MshvVcpu {
             self.io_port_pio_write(port, &data[0..len])?;
         } else {
             self.io_port_pio_read(port, &mut data[0..len])?;
-
-            let v = u32::from_le_bytes(data);
-            /* Preserve high bits in EAX but clear out high bits in RAX */
-            let mask = 0xffffffff >> (32 - len * 8);
-            let eax = (info.rax as u32 & !mask) | (v & mask);
-            ret_rax = eax as u64;
+            ret_rax = merge_io_in_rax(info.rax, data, len);
         }
 
         self.advance_rip_update_rax(info, ret_rax)
@@ -355,5 +358,22 @@ mod tests {
 
         MshvVcpu::io_port_access_len(&bad_size).unwrap_err();
         MshvVcpu::io_port_is_write(&bad_access).unwrap_err();
+    }
+
+    #[test]
+    fn test_merge_io_in_rax() {
+        let rax = 0x1122_3344_5566_7788;
+        assert_eq!(
+            merge_io_in_rax(rax, [0xaa, 0, 0, 0], 1),
+            0x1122_3344_5566_77aa
+        );
+        assert_eq!(
+            merge_io_in_rax(rax, [0xaa, 0xbb, 0, 0], 2),
+            0x1122_3344_5566_bbaa
+        );
+        assert_eq!(
+            merge_io_in_rax(rax, [0xaa, 0xbb, 0xcc, 0xdd], 4),
+            0x0000_0000_ddcc_bbaa
+        );
     }
 }
