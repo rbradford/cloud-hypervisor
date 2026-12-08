@@ -42,6 +42,8 @@ use crate::arch::aarch64::regs::{
 use crate::arch::emulator::PlatformEmulator;
 #[cfg(target_arch = "x86_64")]
 use crate::arch::x86::emulator::Emulator;
+#[cfg(feature = "sev_snp")]
+use crate::arch::x86::{Exception, MTRR_MSR_INDICES};
 #[cfg(target_arch = "x86_64")]
 use crate::arch::x86::{LapicState, SpecialRegisters, VcpuMsrConfigUpdate};
 #[cfg(target_arch = "aarch64")]
@@ -99,11 +101,33 @@ const SVM_EXITCODE_MSR: u32 = 0x7c;
 
 // GHCB NAE return codes (AMD GHCB Specification v2, Section 2.3.1)
 #[cfg(feature = "sev_snp")]
+const GHCB_HV_RESP_ISSUE_EXCEPTION: u64 = 1;
+#[cfg(feature = "sev_snp")]
 const GHCB_HV_RESP_MALFORMED_INPUT: u64 = 2;
 #[cfg(feature = "sev_snp")]
 const GHCB_ERR_INVALID_SCRATCH_AREA: u64 = 3;
 #[cfg(feature = "sev_snp")]
 const GHCB_ERR_INVALID_INPUT: u64 = 5;
+
+#[cfg(feature = "sev_snp")]
+const SVM_EVTINJ_TYPE_EXEPT: u64 = 3 << 8;
+#[cfg(feature = "sev_snp")]
+const SVM_EVTINJ_VALID_ERR: u64 = 1 << 11;
+#[cfg(feature = "sev_snp")]
+const SVM_EVTINJ_VALID: u64 = 1 << 31;
+#[cfg(feature = "sev_snp")]
+const GHCB_EVENTINJ_GP0: u64 =
+    SVM_EVTINJ_VALID | SVM_EVTINJ_VALID_ERR | SVM_EVTINJ_TYPE_EXEPT | (Exception::GP as u64);
+
+#[cfg(feature = "sev_snp")]
+fn ghcb_msr_allowed(msr_index: u32, is_write: bool) -> bool {
+    match msr_index {
+        IA32_MSR_TSC | IA32_MSR_TSC_ADJUST | IA32_MSR_MTRR_CAP | IA32_MSR_MISC_ENABLE => !is_write,
+        IA32_MSR_SPEC_CTRL | IA32_MSR_TSC_AUX => true,
+        idx if MTRR_MSR_INDICES.contains(&idx) => true,
+        _ => false,
+    }
+}
 
 #[cfg(feature = "sev_snp")]
 const GHCB_SHARED_START: usize = std::mem::offset_of!(svm_ghcb_base, shared);
@@ -1425,57 +1449,106 @@ impl cpu::Vcpu for MshvVcpu {
                                     let exit_info1 =
                                         info.__bindgen_anon_2.__bindgen_anon_1.sw_exit_info1;
                                     // SAFETY: Accessing fields from the mapped GHCB page
-                                    let msr_index = unsafe { (*ghcb).rcx } as u32;
+                                    let msr_index =
+                                        unsafe { ptr::read_volatile(ptr::addr_of!((*ghcb).rcx)) }
+                                            as u32;
                                     let is_write = exit_info1 & 1 != 0;
 
-                                    if is_write {
-                                        // SAFETY: Accessing fields from the mapped GHCB page
-                                        let msr_lo = unsafe { (*ghcb).rax } as u32;
-                                        // SAFETY: Accessing fields from the mapped GHCB page
-                                        let msr_hi = unsafe { (*ghcb).rdx } as u32;
-                                        let msr_val = ((msr_hi as u64) << 32) | (msr_lo as u64);
+                                    if !ghcb_msr_allowed(msr_index, is_write) {
                                         debug!(
-                                            "GHCB MSR WRITE: index=0x{msr_index:x} val=0x{msr_val:x}"
+                                            "GHCB MSR {} disallowed: index={msr_index:#x}",
+                                            if is_write { "WRITE" } else { "READ" }
+                                        );
+                                        self.ghcb_set_error(
+                                            GHCB_HV_RESP_ISSUE_EXCEPTION,
+                                            GHCB_EVENTINJ_GP0,
+                                        );
+                                    } else if is_write {
+                                        // SAFETY: Accessing fields from the mapped GHCB page
+                                        let msr_lo = unsafe {
+                                            ptr::read_volatile(ptr::addr_of!((*ghcb).rax))
+                                        }
+                                            as u32;
+                                        // SAFETY: Accessing fields from the mapped GHCB page
+                                        let msr_hi = unsafe {
+                                            ptr::read_volatile(ptr::addr_of!((*ghcb).rdx))
+                                        }
+                                            as u32;
+                                        let msr_val = (u64::from(msr_hi) << 32) | u64::from(msr_lo);
+                                        debug!(
+                                            "GHCB MSR WRITE: index={msr_index:#x} val={msr_val:#x}"
                                         );
                                         let entry = msr_entry {
                                             index: msr_index,
                                             data: msr_val,
                                             ..Default::default()
                                         };
-                                        let msr_entries = MsrEntries::from_entries(&[entry])
-                                            .map_err(|e| {
-                                                cpu::HypervisorCpuError::RunVcpu(e.into())
-                                            })?;
-                                        self.fd.set_msrs(&msr_entries).map_err(|e| {
-                                            cpu::HypervisorCpuError::RunVcpu(e.into())
-                                        })?;
+                                        match MsrEntries::from_entries(&[entry])
+                                            .map_err(anyhow::Error::from)
+                                            .and_then(|e| {
+                                                self.fd.set_msrs(&e).map_err(anyhow::Error::from)
+                                            }) {
+                                            Ok(_) => {
+                                                self.clear_swexit_info1()?;
+                                            }
+                                            Err(e) => {
+                                                warn!(
+                                                    "GHCB MSR WRITE failed for index={msr_index:#x}: {e}"
+                                                );
+                                                self.ghcb_set_error(
+                                                    GHCB_HV_RESP_ISSUE_EXCEPTION,
+                                                    GHCB_EVENTINJ_GP0,
+                                                );
+                                            }
+                                        }
                                     } else {
                                         let entry = msr_entry {
                                             index: msr_index,
                                             ..Default::default()
                                         };
-                                        let mut msr_entries = MsrEntries::from_entries(&[entry])
-                                            .map_err(|e| {
-                                                cpu::HypervisorCpuError::RunVcpu(e.into())
-                                            })?;
-                                        self.fd.get_msrs(&mut msr_entries).map_err(|e| {
-                                            cpu::HypervisorCpuError::RunVcpu(e.into())
-                                        })?;
-                                        let msr_slice = msr_entries.as_slice();
-                                        if msr_slice.is_empty() {
-                                            return Err(cpu::HypervisorCpuError::RunVcpu(anyhow!(
-                                                "get_msrs returned no entries for index 0x{msr_index:x}"
-                                            )));
+                                        let res = MsrEntries::from_entries(&[entry])
+                                            .map_err(anyhow::Error::from)
+                                            .and_then(|mut entries| {
+                                                let count = self.fd.get_msrs(&mut entries)?;
+                                                if count != 1 {
+                                                    return Err(anyhow!(
+                                                        "get_msrs returned {count} entries for index {msr_index:#x}"
+                                                    ));
+                                                }
+                                                entries
+                                                    .as_slice()
+                                                    .first()
+                                                    .map(|e| e.data)
+                                                    .ok_or_else(|| {
+                                                        anyhow!(
+                                                            "get_msrs returned no entries for index {msr_index:#x}"
+                                                        )
+                                                    })
+                                            });
+                                        match res {
+                                            Ok(msr_val) => {
+                                                debug!(
+                                                    "GHCB MSR READ: index={msr_index:#x} val={msr_val:#x}"
+                                                );
+                                                set_svm_field_u64_ptr!(
+                                                    ghcb,
+                                                    rax,
+                                                    msr_val & 0xFFFF_FFFF
+                                                );
+                                                set_svm_field_u64_ptr!(ghcb, rdx, msr_val >> 32);
+                                                self.clear_swexit_info1()?;
+                                            }
+                                            Err(e) => {
+                                                warn!(
+                                                    "GHCB MSR READ failed for index={msr_index:#x}: {e}"
+                                                );
+                                                self.ghcb_set_error(
+                                                    GHCB_HV_RESP_ISSUE_EXCEPTION,
+                                                    GHCB_EVENTINJ_GP0,
+                                                );
+                                            }
                                         }
-                                        let msr_val = msr_slice[0].data;
-                                        debug!(
-                                            "GHCB MSR READ: index=0x{msr_index:x} val=0x{msr_val:x}"
-                                        );
-                                        set_svm_field_u64_ptr!(ghcb, rax, msr_val & 0xFFFFFFFF);
-                                        set_svm_field_u64_ptr!(ghcb, rdx, msr_val >> 32);
                                     }
-
-                                    self.clear_swexit_info1()?;
                                 }
                                 _ => {
                                     return Err(cpu::HypervisorCpuError::RunVcpu(anyhow!(
@@ -2906,5 +2979,28 @@ mod tests {
             None
         );
         assert_eq!(ghcb_scratch_range(ghcb_gpa, shared, u64::MAX, 2), None);
+    }
+
+    #[test]
+    fn ghcb_msr_allowlist_and_gp_encoding() {
+        assert!(ghcb_msr_allowed(IA32_MSR_MTRR_CAP, false));
+        assert!(!ghcb_msr_allowed(IA32_MSR_MTRR_CAP, true));
+        assert!(ghcb_msr_allowed(IA32_MSR_MISC_ENABLE, false));
+        assert!(!ghcb_msr_allowed(IA32_MSR_MISC_ENABLE, true));
+        assert!(ghcb_msr_allowed(IA32_MSR_SPEC_CTRL, true));
+        assert!(ghcb_msr_allowed(IA32_MSR_MTRR_DEF_TYPE, true));
+
+        for blocked in [
+            IA32_MSR_EFER,
+            IA32_MSR_APIC_BASE,
+            HV_X64_MSR_SCONTROL,
+            MSR_IA32_S_CET,
+            0xffff_ffff,
+        ] {
+            assert!(!ghcb_msr_allowed(blocked, false));
+            assert!(!ghcb_msr_allowed(blocked, true));
+        }
+
+        assert_eq!(GHCB_EVENTINJ_GP0, 0x8000_0b0d);
     }
 }
