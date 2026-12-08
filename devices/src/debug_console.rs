@@ -37,7 +37,10 @@ impl DebugConsole {
 }
 
 impl BusDevice for DebugConsole {
-    fn read(&mut self, _base: u64, _offset: u64, _data: &mut [u8]) {}
+    fn read(&mut self, _base: u64, _offset: u64, data: &mut [u8]) {
+        // Bochs and QEMU debugcon convention returns 0xe9 for probing.
+        data.fill(0xe9);
+    }
 
     fn write(&mut self, _base: u64, _offset: u64, data: &[u8]) -> Option<Arc<Barrier>> {
         if let Err(e) = self.out.write_all(data) {
