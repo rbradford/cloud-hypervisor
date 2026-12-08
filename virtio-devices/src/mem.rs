@@ -522,9 +522,6 @@ impl MemEpollHandler {
         let mut config = self.config.lock().unwrap();
         let size: u64 = nb_blocks as u64 * config.block_size;
 
-        if plug && (config.plugged_size + size > config.requested_size) {
-            return VIRTIO_MEM_RESP_NACK;
-        }
         if !config.is_valid_range(addr, size) {
             return VIRTIO_MEM_RESP_ERROR;
         }
@@ -538,6 +535,15 @@ impl MemEpollHandler {
             !plug,
         ) {
             return VIRTIO_MEM_RESP_ERROR;
+        }
+
+        if plug
+            && config
+                .plugged_size
+                .checked_add(size)
+                .is_none_or(|plugged| plugged > config.requested_size)
+        {
+            return VIRTIO_MEM_RESP_NACK;
         }
 
         if !plug && let Err(e) = self.discard_memory_range(offset, size) {
@@ -1134,6 +1140,74 @@ mod tests {
         assert_eq!(
             *second.unmaps.lock().unwrap(),
             vec![(0, VIRTIO_MEM_DEFAULT_BLOCK_SIZE)]
+        );
+    }
+
+    struct NoopInterrupt;
+
+    impl VirtioInterrupt for NoopInterrupt {
+        fn trigger(&self, _int_type: VirtioInterruptType) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn test_handler(nb_blocks: u64, requested_size: u64) -> MemEpollHandler {
+        let region_size = nb_blocks * VIRTIO_MEM_DEFAULT_BLOCK_SIZE;
+        let region = Arc::new(
+            vm_memory::GuestRegionMmap::from_range(GuestAddress(0), region_size as usize, None)
+                .unwrap()
+                .into(),
+        );
+        let config = VirtioMemConfig {
+            block_size: VIRTIO_MEM_DEFAULT_BLOCK_SIZE,
+            addr: 0,
+            region_size,
+            usable_region_size: region_size,
+            plugged_size: 0,
+            requested_size,
+            ..Default::default()
+        };
+        MemEpollHandler {
+            mem: GuestMemory::from_ranges(&[(GuestAddress(0), 0x1000)]).unwrap(),
+            region,
+            host_fd: None,
+            blocks_state: Arc::new(Mutex::new(BlocksState::new(region_size))),
+            config: Arc::new(Mutex::new(config)),
+            queue: Queue::new(QUEUE_SIZE).unwrap(),
+            interrupt_cb: Arc::new(NoopInterrupt),
+            queue_evt: EventFd::new(0).unwrap(),
+            kill_evt: EventFd::new(0).unwrap(),
+            pause_evt: EventFd::new(0).unwrap(),
+            hugepages: false,
+            dma_mapping_handlers: Arc::new(Mutex::new(BTreeMap::new())),
+        }
+    }
+
+    #[test]
+    fn plug_validates_range_and_state_before_capacity() {
+        let mut handler = test_handler(4, 0);
+        handler.blocks_state.lock().unwrap().set_range(0, 1, true);
+        handler.config.lock().unwrap().plugged_size = VIRTIO_MEM_DEFAULT_BLOCK_SIZE;
+
+        // Misaligned, out-of-range and already-plugged PLUG requests must
+        // return ERROR even when requested_size is 0.
+        assert_eq!(
+            handler.state_change_request(1, 1, true),
+            VIRTIO_MEM_RESP_ERROR
+        );
+        assert_eq!(
+            handler.state_change_request(4 * VIRTIO_MEM_DEFAULT_BLOCK_SIZE, 1, true),
+            VIRTIO_MEM_RESP_ERROR
+        );
+        assert_eq!(
+            handler.state_change_request(0, 1, true),
+            VIRTIO_MEM_RESP_ERROR
+        );
+
+        // A valid unplugged block exceeding requested_size returns NACK.
+        assert_eq!(
+            handler.state_change_request(VIRTIO_MEM_DEFAULT_BLOCK_SIZE, 1, true),
+            VIRTIO_MEM_RESP_NACK
         );
     }
 }
