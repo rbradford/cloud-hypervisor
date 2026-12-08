@@ -815,6 +815,49 @@ impl Net {
         Some(buf)
     }
 
+    fn validate_queues(
+        &self,
+        queues: &[(u16, Queue, EventFd)],
+    ) -> result::Result<Option<usize>, ActivateError> {
+        let max_pairs = if self.common.feature_acked(VIRTIO_NET_F_MQ.into()) {
+            u16::try_from(self.common.queue_sizes.len() / 2)
+                .map_err(|_| ActivateError::BadActivate)?
+        } else {
+            1
+        };
+        let ctrl_queue_index = max_pairs.checked_mul(2).ok_or(ActivateError::BadActivate)?;
+
+        let ctrl_pos = if self.common.feature_acked(VIRTIO_NET_F_CTRL_VQ.into()) {
+            queues
+                .iter()
+                .position(|(idx, _, _)| *idx == ctrl_queue_index)
+        } else {
+            None
+        };
+
+        let mut data_indices: Vec<u16> = queues
+            .iter()
+            .enumerate()
+            .filter(|(pos, _)| Some(*pos) != ctrl_pos)
+            .map(|(_, (idx, _, _))| *idx)
+            .collect();
+        data_indices.sort_unstable();
+
+        let num_data_queues = data_indices.len();
+        if num_data_queues == 0
+            || !num_data_queues.is_multiple_of(2)
+            || num_data_queues / 2 > usize::from(max_pairs)
+            || data_indices
+                .iter()
+                .enumerate()
+                .any(|(pos, idx)| usize::from(*idx) != pos)
+        {
+            return Err(ActivateError::BadActivate);
+        }
+
+        Ok(ctrl_pos)
+    }
+
     #[cfg(fuzzing)]
     pub fn wait_for_epoll_threads(&mut self) {
         self.common.wait_for_epoll_threads();
@@ -853,15 +896,14 @@ impl VirtioDevice for Net {
             ..
         } = context;
         self.device_status = device_status;
+        self.common.check_access_platform()?;
+        let ctrl_pos = self.validate_queues(&queues)?;
         self.common.activate(&queues, Arc::clone(&interrupt_cb))?;
 
-        let num_queues = u16::try_from(queues.len()).map_err(|_| ActivateError::BadActivate)?;
         let event_idx = self.common.feature_acked(VIRTIO_RING_F_EVENT_IDX.into());
-
-        let has_ctrl_queue =
-            self.common.feature_acked(VIRTIO_NET_F_CTRL_VQ.into()) && !num_queues.is_multiple_of(2);
-        let ctrl_threads = if has_ctrl_queue { 1 } else { 0 };
-        let qp_threads = (num_queues - ctrl_threads) / 2;
+        let ctrl_queue = ctrl_pos.map(|pos| queues.remove(pos));
+        queues.sort_by_key(|(idx, _, _)| *idx);
+        let qp_threads = (queues.len() / 2) as u16;
 
         // Only a queue pair with a worker drains its tap queue, so detach the
         // rest before the workers start.
@@ -876,10 +918,7 @@ impl VirtioDevice for Net {
         self.curr_queue_pairs
             .store(curr_queue_pairs, Ordering::Release);
 
-        if has_ctrl_queue {
-            let ctrl_queue_index = num_queues - 1;
-            let (_, mut ctrl_queue, ctrl_queue_evt) = queues.remove(ctrl_queue_index as usize);
-
+        if let Some((ctrl_queue_index, mut ctrl_queue, ctrl_queue_evt)) = ctrl_queue {
             ctrl_queue.set_event_idx(event_idx);
 
             let (kill_evt, pause_evt) = self.common.dup_eventfds()?;
@@ -945,7 +984,7 @@ impl VirtioDevice for Net {
             let tx = TxVirtio::new(self.common.acked_features);
             let rx_tap_listening = false;
 
-            let (_, queue_0, queue_evt_0) = queues.remove(0);
+            let (rx_queue_index, queue_0, queue_evt_0) = queues.remove(0);
             let (_, queue_1, queue_evt_1) = queues.remove(0);
             let mut queue_pair = (queue_0, queue_1);
             queue_pair.0.set_event_idx(event_idx);
@@ -993,7 +1032,7 @@ impl VirtioDevice for Net {
                     access_platform: self.common.access_platform(),
                 },
                 mem: mem.clone(),
-                queue_index_base: (i * 2) as u16,
+                queue_index_base: rx_queue_index,
                 queue_pair,
                 queue_evt_pair,
                 interrupt_cb: Arc::clone(&interrupt_cb),
@@ -1544,5 +1583,52 @@ mod tests {
 
         net.reset();
         assert_eq!(net.state().curr_queue_pairs, Some(1));
+    }
+
+    #[test]
+    fn test_validate_queues_by_transport_index() {
+        let make_queues = |indices: &[u16]| -> Vec<(u16, Queue, EventFd)> {
+            indices
+                .iter()
+                .map(|&idx| {
+                    (
+                        idx,
+                        Queue::new(256).unwrap(),
+                        EventFd::new(libc::EFD_NONBLOCK).unwrap(),
+                    )
+                })
+                .collect()
+        };
+
+        let mut net_mq =
+            test_net((1 << VIRTIO_NET_F_MQ) | (1 << VIRTIO_NET_F_CTRL_VQ), None).unwrap();
+        net_mq.common.queue_sizes = vec![256; 9];
+
+        let qs = make_queues(&[0, 1, 8]);
+        let ctrl_pos = net_mq.validate_queues(&qs).unwrap().unwrap();
+        assert_eq!(qs[ctrl_pos].0, 8);
+        assert_eq!(net_mq.validate_queues(&make_queues(&[0, 1])).unwrap(), None);
+        assert_matches!(
+            net_mq.validate_queues(&make_queues(&[0, 1, 2])),
+            Err(ActivateError::BadActivate)
+        );
+        assert_matches!(
+            net_mq.validate_queues(&make_queues(&[2, 3])),
+            Err(ActivateError::BadActivate)
+        );
+        assert_matches!(
+            net_mq.validate_queues(&make_queues(&[0])),
+            Err(ActivateError::BadActivate)
+        );
+
+        let mut net_single = test_net(1 << VIRTIO_NET_F_CTRL_VQ, None).unwrap();
+        net_single.common.queue_sizes = vec![256; 9];
+        let qs = make_queues(&[0, 1, 2]);
+        let ctrl_pos = net_single.validate_queues(&qs).unwrap().unwrap();
+        assert_eq!(qs[ctrl_pos].0, 2);
+        assert_matches!(
+            net_single.validate_queues(&make_queues(&[0, 1, 8])),
+            Err(ActivateError::BadActivate)
+        );
     }
 }
