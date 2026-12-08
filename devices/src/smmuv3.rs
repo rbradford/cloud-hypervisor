@@ -854,6 +854,18 @@ impl Smmuv3 {
         self.configure_stream(sid)
     }
 
+    fn handle_cfgi_ste_range(&mut self, cmd: &Command) -> Result<(), Error> {
+        let range = (cmd.word1 & 0x1f) as u32;
+        let mask = ((1u64 << (range + 1)) - 1) as u32;
+        let start = cmd.stream_id() & !mask;
+        let sids = self
+            .backend
+            .device_ids()
+            .into_iter()
+            .filter(|&sid| (sid & !mask) == start);
+        self.configure_streams(sids)
+    }
+
     fn configure_stream(&mut self, sid: u32) -> Result<(), Error> {
         if self.cr0 & CR0_SMMUEN == 0 {
             return if self.gbpa & GBPA_ABORT != 0 {
@@ -940,13 +952,7 @@ impl Smmuv3 {
 
         match cmd.opcode {
             CMD_CFGI_STE => self.handle_cfgi_ste(cmd.stream_id()),
-            CMD_CFGI_STE_RANGE => {
-                debug!(
-                    "SMMUv3 CFGI_STE_RANGE (SID {:#x}): no cached STE state",
-                    cmd.stream_id()
-                );
-                Ok(())
-            }
+            CMD_CFGI_STE_RANGE => self.handle_cfgi_ste_range(cmd),
             CMD_ATC_INV if self.idr0 & IDR0_ATS == 0 => Err(Error::IllegalCommand(cmd.opcode)),
             CMD_ATC_INV if self.cr0 & CR0_SMMUEN == 0 => Ok(()),
             CMD_CFGI_CD | CMD_CFGI_CD_ALL | CMD_TLBI_NH_ALL | CMD_TLBI_NH_ASID | CMD_TLBI_NH_VA
@@ -2010,6 +2016,51 @@ mod tests {
                 StreamAction::Install(0),
                 StreamAction::Blocking(0),
                 StreamAction::Install(1),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_cfgi_ste_range_and_cfgi_all() {
+        let mem = GuestMemory::from_ranges(&[(GuestAddress(0), 0x1_0000)]).unwrap();
+        let backend = RecordingBackend::new(vec![0, 5, 8]);
+        let group = || Arc::new(NoopInterrupts) as Arc<dyn InterruptSourceGroup>;
+        let mut smmuv3 = Smmuv3::new(
+            "smmuv3".to_string(),
+            mem,
+            Smmuv3Interrupts {
+                event: group(),
+                gerror: group(),
+                sync: group(),
+                cmdqv_error: None,
+            },
+            Arc::clone(&backend) as Arc<dyn PhysicalIommu>,
+            None,
+            None,
+        );
+
+        // Range=1 covers 4 aligned StreamIDs: SID 4..=7.
+        let sub_range = Command {
+            opcode: CMD_CFGI_STE_RANGE,
+            word0: u64::from(CMD_CFGI_STE_RANGE) | (4u64 << 32),
+            word1: 1,
+        };
+        smmuv3.dispatch_command(&sub_range).unwrap();
+        assert_eq!(backend.take_actions(), vec![StreamAction::Passthrough(5)]);
+
+        // Range=31 is CMD_CFGI_ALL and covers every attached StreamID.
+        let all = Command {
+            opcode: CMD_CFGI_STE_RANGE,
+            word0: u64::from(CMD_CFGI_STE_RANGE),
+            word1: 31,
+        };
+        smmuv3.dispatch_command(&all).unwrap();
+        assert_eq!(
+            backend.take_actions(),
+            vec![
+                StreamAction::Passthrough(0),
+                StreamAction::Passthrough(5),
+                StreamAction::Passthrough(8),
             ]
         );
     }
