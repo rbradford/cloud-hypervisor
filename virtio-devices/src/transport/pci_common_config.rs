@@ -6,6 +6,7 @@
 //
 // SPDX-License-Identifier: Apache-2.0 AND BSD-3-Clause
 
+use std::collections::BTreeMap;
 use std::result;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU16, Ordering};
 use std::sync::{Arc, Mutex};
@@ -37,6 +38,8 @@ pub struct VirtioPciCommonConfigState {
     pub queue_select: u16,
     pub msix_config: u16,
     pub msix_queues: Vec<u16>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub guest_queue_addrs: BTreeMap<u16, [u64; 3]>,
 }
 
 /* The standard layout for the ring is a continuous chunk of memory which looks
@@ -148,6 +151,7 @@ pub struct VirtioPciCommonConfig {
     pub queue_select: u16,
     pub msix_config: Arc<AtomicU16>,
     pub msix_queues: Arc<Mutex<Vec<u16>>>,
+    guest_queue_addrs: BTreeMap<u16, [u64; 3]>,
 }
 
 impl VirtioPciCommonConfig {
@@ -164,6 +168,7 @@ impl VirtioPciCommonConfig {
             queue_select: state.queue_select,
             msix_config: Arc::new(AtomicU16::new(state.msix_config)),
             msix_queues: Arc::new(Mutex::new(state.msix_queues)),
+            guest_queue_addrs: state.guest_queue_addrs,
         }
     }
 
@@ -188,6 +193,7 @@ impl VirtioPciCommonConfig {
             queue_select: self.queue_select,
             msix_config: self.msix_config.load(Ordering::Acquire),
             msix_queues: self.msix_queues.lock().unwrap().clone(),
+            guest_queue_addrs: self.guest_queue_addrs.clone(),
         }
     }
 
@@ -206,6 +212,7 @@ impl VirtioPciCommonConfig {
         self.msix_config
             .store(VIRTQ_MSI_NO_VECTOR, Ordering::Release);
         self.msix_queues.lock().unwrap().fill(VIRTQ_MSI_NO_VECTOR);
+        self.guest_queue_addrs.clear();
     }
 
     pub fn read(&mut self, offset: u64, data: &mut [u8], queues: &[Queue]) {
@@ -221,11 +228,11 @@ impl VirtioPciCommonConfig {
                 data.copy_from_slice(&v.to_le_bytes());
             }
             4 => {
-                let v = self.read_common_config_dword(offset);
+                let v = self.read_common_config_dword(offset, queues);
                 data.copy_from_slice(&v.to_le_bytes());
             }
             8 => {
-                let v = self.read_common_config_qword(offset);
+                let v = self.read_common_config_qword(offset, queues);
                 data.copy_from_slice(&v.to_le_bytes());
             }
             _ => debug!("invalid data length for virtio read: len {}", data.len()),
@@ -332,6 +339,7 @@ impl VirtioPciCommonConfig {
 
     fn write_common_config_word(&mut self, offset: u64, value: u16, queues: &mut [Queue]) {
         debug!("write_common_config_word: offset 0x{offset:x}");
+        let mut saved_addrs = None;
         match offset {
             VIRTIO_PCI_COMMON_MSIX_CONFIG => self.msix_config.store(value, Ordering::Release),
             0x16 => self.queue_select = value,
@@ -361,6 +369,7 @@ impl VirtioPciCommonConfig {
                     None
                 };
                 if let Some(access_platform) = access_platform {
+                    let guest_addrs = [q.desc_table(), q.avail_ring(), q.used_ring()];
                     let desc_table = match access_platform.translate_gva(
                         q.desc_table(),
                         get_vring_size(VringType::Desc, q.size()),
@@ -406,6 +415,7 @@ impl VirtioPciCommonConfig {
                         Some((used_ring & 0xffff_ffff) as u32),
                         Some((used_ring >> 32) as u32),
                     );
+                    saved_addrs = Some(guest_addrs);
                 }
                 q.set_ready(ready);
             }),
@@ -413,9 +423,25 @@ impl VirtioPciCommonConfig {
                 debug!("invalid virtio register word write: 0x{offset:x}");
             }
         }
+        if let Some(addrs) = saved_addrs {
+            self.guest_queue_addrs.insert(self.queue_select, addrs);
+        }
     }
 
-    fn read_common_config_dword(&self, offset: u64) -> u32 {
+    fn queue_addr(&self, queues: &[Queue], idx: usize) -> u64 {
+        if let Some(addrs) = self.guest_queue_addrs.get(&self.queue_select) {
+            return addrs[idx];
+        }
+        self.with_queue(queues, |q| match idx {
+            0 => q.desc_table(),
+            1 => q.avail_ring(),
+            2 => q.used_ring(),
+            _ => unreachable!(),
+        })
+        .unwrap_or(0)
+    }
+
+    fn read_common_config_dword(&self, offset: u64, queues: &[Queue]) -> u32 {
         debug!("read_common_config_dword: offset 0x{offset:x}");
         match offset {
             0x00 => self.device_feature_select,
@@ -435,6 +461,12 @@ impl VirtioPciCommonConfig {
                     0
                 }
             }
+            0x20 => self.queue_addr(queues, 0) as u32,
+            0x24 => (self.queue_addr(queues, 0) >> 32) as u32,
+            0x28 => self.queue_addr(queues, 1) as u32,
+            0x2c => (self.queue_addr(queues, 1) >> 32) as u32,
+            0x30 => self.queue_addr(queues, 2) as u32,
+            0x34 => (self.queue_addr(queues, 2) >> 32) as u32,
             _ => {
                 debug!("invalid virtio register dword read: 0x{offset:x}");
                 0
@@ -487,9 +519,17 @@ impl VirtioPciCommonConfig {
         }
     }
 
-    fn read_common_config_qword(&self, _offset: u64) -> u64 {
-        debug!("read_common_config_qword: offset 0x{_offset:x}");
-        0 // Assume the guest has no reason to read write-only registers.
+    fn read_common_config_qword(&self, offset: u64, queues: &[Queue]) -> u64 {
+        debug!("read_common_config_qword: offset 0x{offset:x}");
+        match offset {
+            0x20 => self.queue_addr(queues, 0),
+            0x28 => self.queue_addr(queues, 1),
+            0x30 => self.queue_addr(queues, 2),
+            _ => {
+                debug!("invalid virtio register qword read: 0x{offset:x}");
+                0
+            }
+        }
     }
 
     fn write_common_config_qword(&mut self, offset: u64, value: u64, queues: &mut [Queue]) {
@@ -586,6 +626,7 @@ mod tests {
             queue_select: 0xff,
             msix_config: Arc::new(AtomicU16::new(0)),
             msix_queues: Arc::new(Mutex::new(vec![0; 3])),
+            guest_queue_addrs: BTreeMap::new(),
         };
 
         let mut queues = Vec::new();
@@ -641,6 +682,7 @@ mod tests {
             queue_select: 0,
             msix_config: Arc::new(AtomicU16::new(0)),
             msix_queues: Arc::new(Mutex::new(vec![0; 1])),
+            guest_queue_addrs: BTreeMap::new(),
         };
 
         let mut queues = vec![Queue::new(256).unwrap()];
@@ -676,6 +718,7 @@ mod tests {
             queue_select: 7,
             msix_config: Arc::new(AtomicU16::new(3)),
             msix_queues: Arc::new(Mutex::new(vec![1, 2, 3])),
+            guest_queue_addrs: BTreeMap::new(),
         };
 
         regs.reset();
@@ -713,6 +756,7 @@ mod tests {
             queue_select: 0,
             msix_config: Arc::new(AtomicU16::new(0)),
             msix_queues: Arc::new(Mutex::new(vec![0; 1])),
+            guest_queue_addrs: BTreeMap::new(),
         }
     }
 
@@ -971,5 +1015,83 @@ mod tests {
         regs.reset();
         assert_eq!(read_word(&mut regs, &mut queues, 0), 0);
         assert_eq!(read_word(&mut regs, &mut queues, 1), 0);
+    }
+
+    #[test]
+    fn queue_address_reads_preserve_guest_addresses() {
+        use std::io;
+
+        use vm_virtio::AccessPlatform;
+
+        #[derive(Debug)]
+        struct ShiftPlatform(u64);
+        impl AccessPlatform for ShiftPlatform {
+            fn translate_gva(&self, base: u64, _size: u64, _access: AccessType) -> io::Result<u64> {
+                Ok(base - self.0)
+            }
+            fn translate_gpa(&self, base: u64, _size: u64) -> io::Result<u64> {
+                Ok(base + self.0)
+            }
+        }
+
+        struct PlatformDevice(Arc<dyn AccessPlatform>);
+        impl VirtioDevice for PlatformDevice {
+            fn device_type(&self) -> u32 {
+                0
+            }
+            fn queue_max_sizes(&self) -> &[u16] {
+                QUEUE_SIZES
+            }
+            fn activate(&mut self, _context: ActivationContext) -> ActivateResult {
+                Ok(())
+            }
+            fn access_platform(&self) -> Option<Arc<dyn AccessPlatform>> {
+                Some(Arc::clone(&self.0))
+            }
+        }
+
+        let shift = 0x1_0000_0000u64;
+        let device: Arc<Mutex<dyn VirtioDevice>> =
+            Arc::new(Mutex::new(PlatformDevice(Arc::new(ShiftPlatform(shift)))));
+        let mut regs = make_regs(0);
+        regs.device = Arc::clone(&device);
+        regs.driver_status
+            .store(DEVICE_FEATURES_OK as u8, Ordering::Release);
+        let mut queues = vec![Queue::new(QUEUE_SIZE).unwrap()];
+        let addrs = [0x1_0000_1000u64, 0x1_0000_2000, 0x1_0000_3000];
+
+        regs.write(0x18, &8u16.to_le_bytes(), &mut queues);
+        for (offset, addr) in [0x20, 0x28, 0x30].into_iter().zip(addrs) {
+            regs.write(offset, &addr.to_le_bytes(), &mut queues);
+        }
+        regs.write(0x1c, &1u16.to_le_bytes(), &mut queues);
+        assert!(queues[0].ready());
+        assert_eq!(queues[0].desc_table(), 0x1000);
+
+        let check_addrs = |r: &mut VirtioPciCommonConfig, q: &[Queue]| {
+            for (offset, expected) in [0x20u64, 0x28, 0x30].into_iter().zip(addrs) {
+                let mut qword = [0u8; 8];
+                r.read(offset, &mut qword, q);
+                assert_eq!(u64::from_le_bytes(qword), expected);
+
+                let mut lo = [0u8; 4];
+                let mut hi = [0u8; 4];
+                r.read(offset, &mut lo, q);
+                r.read(offset + 4, &mut hi, q);
+                assert_eq!(u32::from_le_bytes(lo), expected as u32);
+                assert_eq!(u32::from_le_bytes(hi), (expected >> 32) as u32);
+            }
+        };
+
+        check_addrs(&mut regs, &queues);
+
+        let state = regs.snapshot().unwrap().to_state().unwrap();
+        let mut restored = VirtioPciCommonConfig::new(state, device);
+        check_addrs(&mut restored, &queues);
+
+        restored.write(0x16, &5u16.to_le_bytes(), &mut queues);
+        let mut qword = [0xffu8; 8];
+        restored.read(0x20, &mut qword, &queues);
+        assert_eq!(u64::from_le_bytes(qword), 0);
     }
 }
