@@ -79,12 +79,6 @@ impl MshvVcpu {
         if Self::io_port_is_string(info) {
             self.handle_string_io_port_intercept(info)
         } else {
-            if Self::io_port_has_rep(info) {
-                return Err(cpu::HypervisorCpuError::RunVcpu(anyhow!(
-                    "REP prefix without string I/O is not supported"
-                )));
-            }
-
             self.handle_scalar_io_port_intercept(info)
         }
     }
