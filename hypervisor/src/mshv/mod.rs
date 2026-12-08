@@ -5,7 +5,11 @@
 
 use std::any::Any;
 #[cfg(feature = "sev_snp")]
+use std::collections::BTreeMap;
+#[cfg(feature = "sev_snp")]
 use std::num::NonZeroUsize;
+#[cfg(feature = "sev_snp")]
+use std::ops::Range;
 #[cfg(feature = "sev_snp")]
 use std::ptr;
 use std::sync::{Arc, Mutex};
@@ -224,6 +228,40 @@ impl From<crate::VcpuInit> for mshv_bindings::MshvVcpuInit {
     }
 }
 
+#[cfg(feature = "sev_snp")]
+struct HostPageAccess {
+    // Start and exclusive end of each registered private RAM region.
+    private_regions: BTreeMap<u64, u64>,
+    acquired: AtomicBitmap,
+}
+
+#[cfg(feature = "sev_snp")]
+impl HostPageAccess {
+    fn new(size: usize) -> Self {
+        Self {
+            private_regions: BTreeMap::new(),
+            acquired: AtomicBitmap::new(size, NonZeroUsize::new(HV_PAGE_SIZE).unwrap()),
+        }
+    }
+
+    fn private_range(&self, gpa: u64, size: u32) -> Option<Range<usize>> {
+        let end = gpa.checked_add(u64::from(size))?;
+        let mut cursor = gpa;
+        while cursor < end {
+            let (_, &region_end) = self.private_regions.range(..=cursor).next_back()?;
+            if region_end <= cursor {
+                return None;
+            }
+            cursor = region_end.min(end);
+        }
+        Some(usize::try_from(gpa).ok()?..usize::try_from(end).ok()?)
+    }
+
+    fn revoke_pages(&self, gpa_start: usize, gpa_len: usize) {
+        self.acquired.reset_addr_range(gpa_start, gpa_len);
+    }
+}
+
 /// Wrapper over mshv system ioctls.
 pub struct MshvHypervisor {
     mshv: Mshv,
@@ -359,13 +397,9 @@ impl hypervisor::Hypervisor for MshvHypervisor {
                 #[cfg(feature = "sev_snp")]
                 sev_snp_enabled: mshv_vm_type == VmType::Snp,
                 #[cfg(feature = "sev_snp")]
-                host_access_pages: ArcSwap::new(
-                    AtomicBitmap::new(
-                        _config.mem_size as usize,
-                        NonZeroUsize::new(HV_PAGE_SIZE).unwrap(),
-                    )
-                    .into(),
-                ),
+                host_page_access: Arc::new(Mutex::new(HostPageAccess::new(
+                    _config.mem_size as usize,
+                ))),
             }))
         }
 
@@ -471,7 +505,7 @@ pub struct MshvVcpu {
     #[cfg(feature = "sev_snp")]
     ghcb: Option<Ghcb>,
     #[cfg(feature = "sev_snp")]
-    host_access_pages: ArcSwap<AtomicBitmap>,
+    host_page_access: Arc<Mutex<HostPageAccess>>,
 }
 
 /// Implementation of Vcpu trait for Microsoft Hypervisor
@@ -714,8 +748,7 @@ impl cpu::Vcpu for MshvVcpu {
                     }
 
                     let num_ranges = info.__bindgen_anon_1.range_count();
-                    assert!(num_ranges >= 1);
-                    if num_ranges > 1 {
+                    if num_ranges != 1 {
                         return Err(cpu::HypervisorCpuError::RunVcpu(anyhow!(
                             "Unhandled VCPU exit(GPA_ATTRIBUTE_INTERCEPT): Expected num_ranges to be 1 but found num_ranges {num_ranges:?}"
                         )));
@@ -724,17 +757,37 @@ impl cpu::Vcpu for MshvVcpu {
                     // TODO: we could also deny the request with HvCallCompleteIntercept
                     let mut gpas = Vec::new();
                     let ranges = info.ranges;
-                    let (gfn_start, gfn_count) = snp::parse_gpa_range(ranges[0]).unwrap();
-
-                    // Update the bitmap(cache) to mark the pages as host inaccessible
-                    self.host_access_pages.rcu(|bitmap| {
-                        let bm = Arc::clone(bitmap);
-                        bm.reset_addr_range(gfn_start as usize, gfn_count as usize);
-                        bm
-                    });
+                    let (gfn_start, gfn_count) = snp::parse_gpa_range(ranges[0])
+                        .map_err(|e| cpu::HypervisorCpuError::RunVcpu(e.into()))?;
 
                     debug!("Releasing pages: gfn_start: {gfn_start:x?}, gfn_count: {gfn_count:?}");
-                    let gpa_start = gfn_start * HV_PAGE_SIZE as u64;
+                    let gpa_start =
+                        gfn_start.checked_mul(HV_PAGE_SIZE as u64).ok_or_else(|| {
+                            cpu::HypervisorCpuError::RunVcpu(anyhow!(
+                                "GPA_ATTRIBUTE_INTERCEPT gfn_start overflow: {gfn_start:#x}"
+                            ))
+                        })?;
+                    let gpa_len = gfn_count.checked_mul(HV_PAGE_SIZE as u64).ok_or_else(|| {
+                        cpu::HypervisorCpuError::RunVcpu(anyhow!(
+                            "GPA_ATTRIBUTE_INTERCEPT gfn_count overflow: {gfn_count:#x}"
+                        ))
+                    })?;
+                    gpa_start.checked_add(gpa_len).ok_or_else(|| {
+                        cpu::HypervisorCpuError::RunVcpu(anyhow!(
+                            "GPA_ATTRIBUTE_INTERCEPT range overflow: gpa_start={gpa_start:#x}, len={gpa_len:#x}"
+                        ))
+                    })?;
+                    let reset_start = usize::try_from(gpa_start).map_err(|e| {
+                        cpu::HypervisorCpuError::RunVcpu(anyhow!(
+                            "GPA_ATTRIBUTE_INTERCEPT gpa_start out of range: {e}"
+                        ))
+                    })?;
+                    let reset_len = usize::try_from(gpa_len).map_err(|e| {
+                        cpu::HypervisorCpuError::RunVcpu(anyhow!(
+                            "GPA_ATTRIBUTE_INTERCEPT gpa_len out of range: {e}"
+                        ))
+                    })?;
+
                     for i in 0..gfn_count {
                         gpas.push(gpa_start + i * HV_PAGE_SIZE as u64);
                     }
@@ -759,17 +812,14 @@ impl cpu::Vcpu for MshvVcpu {
                         gpas_slice.copy_from_slice(gpas.as_slice());
                     }
 
+                    // Invalidate the cache even if the release ioctl fails.
+                    let host_access = self.host_page_access.lock().unwrap();
+                    host_access.revoke_pages(reset_start, reset_len);
                     self.vm_fd
                         .modify_gpa_host_access(&gpa_list[0])
                         .map_err(|e| cpu::HypervisorCpuError::RunVcpu(anyhow!(
                             "Unhandled VCPU exit: attribute intercept - couldn't modify host access {e}"
                         )))?;
-                    // Guest is revoking the shared access, so we need to update the bitmap
-                    self.host_access_pages.rcu(|_bitmap| {
-                        let bm = self.host_access_pages.load().as_ref().clone();
-                        bm.reset_addr_range(gpa_start as usize, gfn_count as usize);
-                        bm
-                    });
                     Ok(cpu::VmExit::Ignore)
                 }
                 #[cfg(target_arch = "x86_64")]
@@ -1753,7 +1803,7 @@ pub struct MshvVm {
     #[cfg(feature = "sev_snp")]
     sev_snp_enabled: bool,
     #[cfg(feature = "sev_snp")]
-    host_access_pages: ArcSwap<AtomicBitmap>,
+    host_page_access: Arc<Mutex<HostPageAccess>>,
 }
 
 fn device_type_name(device_type: u32) -> &'static str {
@@ -1905,7 +1955,7 @@ impl vm::Vm for MshvVm {
             #[cfg(feature = "sev_snp")]
             ghcb,
             #[cfg(feature = "sev_snp")]
-            host_access_pages: ArcSwap::new(self.host_access_pages.load().clone()),
+            host_page_access: Arc::clone(&self.host_page_access),
         };
         Ok(Box::new(vcpu))
     }
@@ -2008,6 +2058,22 @@ impl vm::Vm for MshvVm {
             userspace_addr: (userspace_addr as usize).try_into().unwrap(),
             ..Default::default()
         };
+        #[cfg(feature = "sev_snp")]
+        let private_region =
+            if self.sev_snp_enabled && matches!(_visibility, vm::MemoryVisibility::Private) {
+                let end = guest_phys_addr
+                    .checked_add(memory_size as u64)
+                    .ok_or_else(|| vm::HypervisorVmError::CreateUserMemory {
+                        slot,
+                        guest_phys_addr,
+                        size: memory_size as u64,
+                        source: anyhow!("Guest memory region end overflows"),
+                    })?;
+                Some((self.host_page_access.lock().unwrap(), end))
+            } else {
+                None
+            };
+
         self.fd.map_user_memory(user_memory_region).map_err(|e| {
             vm::HypervisorVmError::CreateUserMemory {
                 slot,
@@ -2015,7 +2081,13 @@ impl vm::Vm for MshvVm {
                 size: memory_size as u64,
                 source: e.into(),
             }
-        })
+        })?;
+
+        #[cfg(feature = "sev_snp")]
+        if let Some((mut host_access, end)) = private_region {
+            host_access.private_regions.insert(guest_phys_addr, end);
+        }
+        Ok(())
     }
 
     /// Removes a guest physical memory region.
@@ -2044,6 +2116,11 @@ impl vm::Vm for MshvVm {
             userspace_addr: (userspace_addr as usize).try_into().unwrap(),
             ..Default::default()
         };
+        #[cfg(feature = "sev_snp")]
+        let host_access = self
+            .sev_snp_enabled
+            .then(|| self.host_page_access.lock().unwrap());
+
         self.fd.unmap_user_memory(user_memory_region).map_err(|e| {
             vm::HypervisorVmError::RemoveUserMemory {
                 slot,
@@ -2051,7 +2128,18 @@ impl vm::Vm for MshvVm {
                 size: memory_size as u64,
                 source: e.into(),
             }
-        })
+        })?;
+
+        #[cfg(feature = "sev_snp")]
+        if let Some(mut host_access) = host_access
+            && host_access
+                .private_regions
+                .remove(&guest_phys_addr)
+                .is_some()
+        {
+            host_access.revoke_pages(guest_phys_addr as usize, memory_size);
+        }
+        Ok(())
     }
 
     fn create_passthrough_device(&self) -> vm::Result<VfioDeviceFd> {
@@ -2379,27 +2467,27 @@ impl vm::Vm for MshvVm {
     #[cfg(feature = "sev_snp")]
     fn gain_page_access(&self, gpa: u64, size: u32) -> vm::Result<()> {
         use mshv_ioctls::set_bits;
-        const ONE_GB: usize = 1024 * 1024 * 1024;
 
-        if !self.sev_snp_enabled {
+        if !self.sev_snp_enabled || size == 0 {
             return Ok(());
         }
 
-        let start_gpfn: u64 = gpa >> PAGE_SHIFT;
-        let end_gpfn: u64 = (gpa + size as u64 - 1) >> PAGE_SHIFT;
-
-        // Enlarge the bitmap if the PFN is greater than the bitmap length
-        if end_gpfn >= self.host_access_pages.load().len() as u64 {
-            self.host_access_pages.rcu(|bitmap| {
-                let mut bm = bitmap.as_ref().clone();
-                bm.enlarge(ONE_GB);
-                bm
-            });
+        // Keep the mappings and cache stable until the access ioctl completes.
+        let mut host_access = self.host_page_access.lock().unwrap();
+        let range = host_access.private_range(gpa, size).ok_or_else(|| {
+            vm::HypervisorVmError::ModifyGpaHostAccess(anyhow!(
+                "Invalid private guest memory range: gpa={gpa:#x}, size={size}"
+            ))
+        })?;
+        let bitmap = &mut host_access.acquired;
+        if range.end > bitmap.byte_size() {
+            bitmap.enlarge(range.end - bitmap.byte_size());
         }
 
-        let gpas: Vec<u64> = (start_gpfn..=end_gpfn)
-            .filter(|x| !self.host_access_pages.load().is_bit_set(*x as usize))
-            .map(|x| x << PAGE_SHIFT)
+        let pages = (range.start >> PAGE_SHIFT)..=((range.end - 1) >> PAGE_SHIFT);
+        let gpas: Vec<u64> = pages
+            .filter(|&page| !bitmap.is_bit_set(page))
+            .map(|page| (page as u64) << PAGE_SHIFT)
             .collect();
 
         if !gpas.is_empty() {
@@ -2425,11 +2513,7 @@ impl vm::Vm for MshvVm {
                 .map_err(|e| vm::HypervisorVmError::ModifyGpaHostAccess(e.into()))?;
 
             for acquired_gpa in gpas {
-                self.host_access_pages.rcu(|bitmap| {
-                    let bm = Arc::clone(bitmap);
-                    bm.set_bit((acquired_gpa >> PAGE_SHIFT) as usize);
-                    bm
-                });
+                bitmap.set_bit((acquired_gpa >> PAGE_SHIFT) as usize);
             }
         }
 
@@ -2545,5 +2629,53 @@ impl vm::Vm for MshvVm {
             self.msrs.store(Arc::new(msrs));
         }
         Ok(())
+    }
+}
+
+#[cfg(all(test, feature = "sev_snp"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn host_access_requires_registered_private_memory() {
+        let mut access = HostPageAccess::new(0);
+        access.private_regions =
+            BTreeMap::from([(0x1000, 0x3000), (0x3000, 0x4000), (0x5000, 0x6000)]);
+        assert_eq!(access.private_range(0x1fff, 2), Some(0x1fff..0x2001));
+        assert_eq!(access.private_range(0x1000, 0x3000), Some(0x1000..0x4000));
+        assert_eq!(access.private_range(0x5000, 0x1000), Some(0x5000..0x6000));
+        for (gpa, size) in [
+            (0, 1),
+            (0xfff, 2),
+            (0x3000, 0x2001),
+            (0x4000, 1),
+            (0x6000, 1),
+            (1 << 46, 1),
+            (u64::MAX, 1),
+        ] {
+            assert_eq!(access.private_range(gpa, size), None);
+        }
+    }
+
+    #[test]
+    fn host_access_revocation_clears_shared_pfn_bits() {
+        let shared = Arc::new(Mutex::new(HostPageAccess::new(16 * HV_PAGE_SIZE)));
+        let vcpu_handle = Arc::clone(&shared);
+        {
+            let access = shared.lock().unwrap();
+            for pfn in 2..=6 {
+                access.acquired.set_bit(pfn);
+            }
+        }
+        vcpu_handle
+            .lock()
+            .unwrap()
+            .revoke_pages(3 * HV_PAGE_SIZE, 3 * HV_PAGE_SIZE);
+        let access = shared.lock().unwrap();
+        assert!(access.acquired.is_bit_set(2));
+        for pfn in 3..=5 {
+            assert!(!access.acquired.is_bit_set(pfn));
+        }
+        assert!(access.acquired.is_bit_set(6));
     }
 }
