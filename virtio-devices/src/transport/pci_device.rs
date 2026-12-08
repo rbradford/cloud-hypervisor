@@ -218,13 +218,52 @@ impl VirtioPciCfgCap {
         }
     }
 
-    /// Return the BAR offset and clamped access length for a PCI CFG cap
-    /// indirect BAR access at `window_offset` within `pci_cfg_data`.
-    fn bar_access_params(&self, window_offset: usize, data_len: usize) -> (u64, usize) {
-        let bar_offset = u64::from(self.cap.offset.get()).saturating_add(window_offset as u64);
+    /// Return the BAR 0 offset and access length for an indirect PCI_CFG
+    /// access if the configured window and effective transfer fall within one
+    /// eligible BAR 0 capability region.
+    fn bar_access_params(
+        &self,
+        window_offset: usize,
+        data_len: usize,
+        device_config_size: impl FnOnce() -> u64,
+    ) -> Option<(u64, usize)> {
+        if usize::from(self.cap.pci_bar) != VIRTIO_CONFIG_BAR_INDEX {
+            return None;
+        }
+
         let cap_length = self.cap.length.get() as usize;
-        let rem_length = cap_length.saturating_sub(window_offset);
-        (bar_offset, cmp::min(rem_length, data_len))
+        if !matches!(cap_length, 1 | 2 | 4) {
+            return None;
+        }
+
+        let cap_offset = u64::from(self.cap.offset.get());
+        if !cap_offset.is_multiple_of(cap_length as u64) {
+            return None;
+        }
+        let cap_end = cap_offset.checked_add(cap_length as u64)?;
+
+        let in_region = |start: u64, size: u64| {
+            size > 0 && cap_offset >= start && cap_end <= start.saturating_add(size)
+        };
+        let eligible = in_region(COMMON_CONFIG_BAR_OFFSET, COMMON_CONFIG_SIZE)
+            || in_region(ISR_CONFIG_BAR_OFFSET, ISR_CONFIG_SIZE)
+            || in_region(NOTIFICATION_BAR_OFFSET, NOTIFICATION_SIZE)
+            || (in_region(DEVICE_CONFIG_BAR_OFFSET, DEVICE_CONFIG_SIZE)
+                && in_region(
+                    DEVICE_CONFIG_BAR_OFFSET,
+                    device_config_size().min(DEVICE_CONFIG_SIZE),
+                ));
+        if !eligible {
+            return None;
+        }
+
+        if window_offset >= cap_length || data_len == 0 {
+            return None;
+        }
+        let bar_offset = cap_offset.checked_add(window_offset as u64)?;
+        let access_len = cmp::min(cap_length - window_offset, data_len);
+        bar_offset.checked_add(access_len as u64)?;
+        Some((bar_offset, access_len))
     }
 }
 
@@ -758,47 +797,54 @@ impl VirtioPciDevice {
         Ok(())
     }
 
+    fn pci_cfg_bar_access(&self, window_offset: usize, data_len: usize) -> Option<(u64, usize)> {
+        self.cap_pci_cfg_info
+            .cap
+            .bar_access_params(window_offset, data_len, || {
+                self.device
+                    .lock()
+                    .unwrap()
+                    .config_size()
+                    .unwrap_or(DEVICE_CONFIG_SIZE)
+            })
+    }
+
     fn read_cap_pci_cfg(&mut self, offset: usize, data: &mut [u8]) {
-        let cap_slice = self.cap_pci_cfg_info.cap.as_bytes();
         let data_len = data.len();
-        let cap_len = cap_slice.len();
+        let cap_len = size_of::<VirtioPciCfgCap>();
         if offset.checked_add(data_len).is_none_or(|end| end > cap_len) {
             error!("Failed to read cap_pci_cfg from config space");
             return;
         }
 
-        let bar_idx = usize::from(self.cap_pci_cfg_info.cap.cap.pci_bar);
         let cap_hdr_size = size_of::<VirtioPciCap>();
         if offset < cap_hdr_size {
             let hdr_len = cmp::min(data_len, cap_hdr_size - offset);
+            let cap_slice = self.cap_pci_cfg_info.cap.as_bytes();
             data[..hdr_len].copy_from_slice(&cap_slice[offset..offset + hdr_len]);
 
             if data_len > hdr_len {
                 let bar_data = &mut data[hdr_len..];
-                let (bar_offset, access_len) = self
-                    .cap_pci_cfg_info
-                    .cap
-                    .bar_access_params(0, bar_data.len());
-                if access_len > 0 {
-                    self.read_bar(bar_idx, bar_offset, &mut bar_data[..access_len]);
+                if let Some((bar_offset, access_len)) = self.pci_cfg_bar_access(0, bar_data.len()) {
+                    self.read_bar(
+                        VIRTIO_CONFIG_BAR_INDEX,
+                        bar_offset,
+                        &mut bar_data[..access_len],
+                    );
                 }
             }
         } else {
             let window_offset = offset - cap_hdr_size;
-            let (bar_offset, access_len) = self
-                .cap_pci_cfg_info
-                .cap
-                .bar_access_params(window_offset, data_len);
-            if access_len > 0 {
-                self.read_bar(bar_idx, bar_offset, &mut data[..access_len]);
+            if let Some((bar_offset, access_len)) = self.pci_cfg_bar_access(window_offset, data_len)
+            {
+                self.read_bar(VIRTIO_CONFIG_BAR_INDEX, bar_offset, &mut data[..access_len]);
             }
         }
     }
 
     fn write_cap_pci_cfg(&mut self, offset: usize, data: &[u8]) -> Option<Arc<Barrier>> {
-        let cap_slice = self.cap_pci_cfg_info.cap.as_mut_bytes();
         let data_len = data.len();
-        let cap_len = cap_slice.len();
+        let cap_len = size_of::<VirtioPciCfgCap>();
         if offset.checked_add(data_len).is_none_or(|end| end > cap_len) {
             error!("Failed to write cap_pci_cfg to config space");
             return None;
@@ -807,29 +853,31 @@ impl VirtioPciDevice {
         let cap_hdr_size = size_of::<VirtioPciCap>();
         if offset < cap_hdr_size {
             let hdr_len = cmp::min(data_len, cap_hdr_size - offset);
-            cap_slice[offset..offset + hdr_len].copy_from_slice(&data[..hdr_len]);
+            let cap_slice = self.cap_pci_cfg_info.cap.as_mut_bytes();
+            // Only pci_bar (2), offset (6..10) and length (10..14) are writable.
+            for (i, &byte) in data[..hdr_len].iter().enumerate() {
+                let idx = offset + i;
+                if matches!(idx, 2 | 6..=13) {
+                    cap_slice[idx] = byte;
+                }
+            }
 
             if data_len > hdr_len {
-                let bar_idx = usize::from(self.cap_pci_cfg_info.cap.cap.pci_bar);
                 let bar_data = &data[hdr_len..];
-                let (bar_offset, access_len) = self
-                    .cap_pci_cfg_info
-                    .cap
-                    .bar_access_params(0, bar_data.len());
-                if access_len > 0 {
-                    return self.write_bar(bar_idx, bar_offset, &bar_data[..access_len]);
+                if let Some((bar_offset, access_len)) = self.pci_cfg_bar_access(0, bar_data.len()) {
+                    return self.write_bar(
+                        VIRTIO_CONFIG_BAR_INDEX,
+                        bar_offset,
+                        &bar_data[..access_len],
+                    );
                 }
             }
             None
         } else {
-            let bar_idx = usize::from(self.cap_pci_cfg_info.cap.cap.pci_bar);
             let window_offset = offset - cap_hdr_size;
-            let (bar_offset, access_len) = self
-                .cap_pci_cfg_info
-                .cap
-                .bar_access_params(window_offset, data_len);
-            if access_len > 0 {
-                self.write_bar(bar_idx, bar_offset, &data[..access_len])
+            if let Some((bar_offset, access_len)) = self.pci_cfg_bar_access(window_offset, data_len)
+            {
+                self.write_bar(VIRTIO_CONFIG_BAR_INDEX, bar_offset, &data[..access_len])
             } else {
                 None
             }
@@ -1536,9 +1584,10 @@ mod tests {
         slice[10..14].copy_from_slice(&1u32.to_le_bytes());
 
         // PCI config reads always produce 4 bytes, but cap.length = 1
-        let (bar_offset, access_len) = cap.bar_access_params(0, 4);
-        assert_eq!(bar_offset, 0x14);
-        assert_eq!(access_len, 1);
+        assert_eq!(
+            cap.bar_access_params(0, 4, || DEVICE_CONFIG_SIZE),
+            Some((0x14, 1))
+        );
     }
 
     #[test]
@@ -1550,9 +1599,10 @@ mod tests {
         slice[6..10].copy_from_slice(&0x00u32.to_le_bytes());
         slice[10..14].copy_from_slice(&4u32.to_le_bytes());
 
-        let (bar_offset, access_len) = cap.bar_access_params(0, 2);
-        assert_eq!(bar_offset, 0);
-        assert_eq!(access_len, 2);
+        assert_eq!(
+            cap.bar_access_params(0, 2, || DEVICE_CONFIG_SIZE),
+            Some((0, 2))
+        );
     }
 
     #[test]
@@ -1565,14 +1615,16 @@ mod tests {
         slice[10..14].copy_from_slice(&4u32.to_le_bytes());
 
         // 2-byte access at window_offset = 2 targets 0x16 with length 2
-        let (bar_offset, access_len) = cap.bar_access_params(2, 2);
-        assert_eq!(bar_offset, 0x16);
-        assert_eq!(access_len, 2);
+        assert_eq!(
+            cap.bar_access_params(2, 2, || DEVICE_CONFIG_SIZE),
+            Some((0x16, 2))
+        );
 
-        // Access starting at or past cap.length clamps length to 0
-        let (bar_offset, access_len) = cap.bar_access_params(3, 2);
-        assert_eq!(bar_offset, 0x17);
-        assert_eq!(access_len, 1);
+        assert_eq!(
+            cap.bar_access_params(3, 2, || DEVICE_CONFIG_SIZE),
+            Some((0x17, 1))
+        );
+        assert_eq!(cap.bar_access_params(4, 2, || DEVICE_CONFIG_SIZE), None);
     }
 
     struct TestVirtioDevice {
@@ -1965,5 +2017,60 @@ mod tests {
         let mut buf = [0u8; 4];
         dev.read_cap_pci_cfg(12, &mut buf);
         assert_eq!(buf, [0x00, 0x00, 0x01, 0x00]);
+    }
+
+    #[test]
+    fn pci_cfg_header_preserves_readonly_fields() {
+        let mut dev = make_virtio_pci_device_with_queues(2);
+        dev.cap_pci_cfg_info.cap = VirtioPciCfgCap::new();
+        let initial = dev.cap_pci_cfg_info.cap;
+
+        dev.write_cap_pci_cfg(0, &[0xff, 0xff, 0x02, 0xff]);
+        dev.write_cap_pci_cfg(4, &[0xff, 0xff]);
+        dev.write_cap_pci_cfg(6, &0x14u32.to_le_bytes());
+        dev.write_cap_pci_cfg(10, &4u32.to_le_bytes());
+
+        let cap = dev.cap_pci_cfg_info.cap.cap;
+        assert_eq!(cap.cap_len, initial.cap.cap_len);
+        assert_eq!(cap.cfg_type, initial.cap.cfg_type);
+        assert_eq!(cap.pci_bar, 2);
+        assert_eq!(cap.id, 0);
+        assert_eq!(cap.padding, [0, 0]);
+        assert_eq!(cap.offset.get(), 0x14);
+        assert_eq!(cap.length.get(), 4);
+    }
+
+    #[test]
+    fn pci_cfg_rejects_invalid_window_and_regions() {
+        let mut cap = VirtioPciCfgCap::new();
+        for (bar, offset, length, dev_cfg_size) in [
+            (VIRTIO_SHM_BAR_INDEX as u8, 0, 4, DEVICE_CONFIG_SIZE),
+            (0, 0, 0, DEVICE_CONFIG_SIZE),
+            (0, 0, 3, DEVICE_CONFIG_SIZE),
+            (0, 0, 8, DEVICE_CONFIG_SIZE),
+            (0, 1, 2, DEVICE_CONFIG_SIZE),
+            (0, 2, 4, DEVICE_CONFIG_SIZE),
+            (0, COMMON_CONFIG_SIZE as u32, 4, DEVICE_CONFIG_SIZE),
+            (0, ISR_CONFIG_BAR_OFFSET as u32, 2, DEVICE_CONFIG_SIZE),
+            (0, DEVICE_CONFIG_BAR_OFFSET as u32, 4, 0),
+            (0, MSIX_TABLE_BAR_OFFSET as u32, 4, DEVICE_CONFIG_SIZE),
+            (0, MSIX_PBA_BAR_OFFSET as u32, 4, DEVICE_CONFIG_SIZE),
+            (0, u32::MAX - 3, 4, DEVICE_CONFIG_SIZE),
+        ] {
+            cap.cap.pci_bar = bar;
+            cap.cap.offset = Le32::from(offset);
+            cap.cap.length = Le32::from(length);
+            assert_eq!(cap.bar_access_params(0, 4, || dev_cfg_size), None);
+        }
+
+        cap.cap.pci_bar = 0;
+        cap.cap.offset = Le32::from(ISR_CONFIG_BAR_OFFSET as u32);
+        cap.cap.length = Le32::from(1);
+        assert_eq!(
+            cap.bar_access_params(0, 4, || unreachable!(
+                "non-device region queried config_size"
+            )),
+            Some((ISR_CONFIG_BAR_OFFSET, 1))
+        );
     }
 }
