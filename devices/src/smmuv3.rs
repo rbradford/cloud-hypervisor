@@ -646,13 +646,20 @@ impl Smmuv3 {
                 self.cr0 = (val as u32) & mask;
                 self.cr0ack = self.cr0;
 
-                if previous & CR0_CMDQEN == 0 {
-                    self.consume_cmdq()?;
-                }
+                let cmdq_res = if previous & CR0_CMDQEN == 0 {
+                    self.consume_cmdq()
+                } else {
+                    Ok(())
+                };
 
-                if (previous ^ self.cr0) & CR0_SMMUEN != 0 {
-                    self.configure_all_streams()?;
-                }
+                let streams_res = if (previous ^ self.cr0) & CR0_SMMUEN != 0 {
+                    self.configure_all_streams()
+                } else {
+                    Ok(())
+                };
+
+                cmdq_res?;
+                streams_res?;
             }
             CR1 => self.cr1 = (val as u32) & CR1_WRITE_MASK,
             CR2 => {
@@ -895,12 +902,25 @@ impl Smmuv3 {
         Ok(())
     }
 
-    fn configure_all_streams(&mut self) -> Result<(), Error> {
-        for sid in self.backend.device_ids() {
-            self.configure_stream(sid)?;
+    fn configure_streams(&mut self, sids: impl IntoIterator<Item = u32>) -> Result<(), Error> {
+        let mut first_err = None;
+        for sid in sids {
+            if let Err(e) = self.configure_stream(sid) {
+                warn!("SMMUv3 failed to configure SID {sid:#x}: {e}");
+                if first_err.is_none() {
+                    first_err = Some(e);
+                }
+            }
         }
 
-        Ok(())
+        match first_err {
+            Some(e) => Err(e),
+            None => Ok(()),
+        }
+    }
+
+    fn configure_all_streams(&mut self) -> Result<(), Error> {
+        self.configure_streams(self.backend.device_ids())
     }
 
     fn dispatch_command(&mut self, cmd: &Command) -> Result<(), Error> {
@@ -1938,6 +1958,59 @@ mod tests {
         assert_eq!(
             backend.take_actions(),
             vec![StreamAction::Install(0), StreamAction::Blocking(0)]
+        );
+    }
+
+    #[test]
+    fn test_cr0_and_configure_all_streams_continue_after_error() {
+        let mem = GuestMemory::from_ranges(&[(GuestAddress(0), 0x1_0000)]).unwrap();
+        let strtab_base: u64 = 0x2000;
+        let s1_ste = STE_V | (u64::from(STE_CONFIG_S1_ONLY) << STE_CONFIG_SHIFT);
+        mem.memory()
+            .write_obj::<u64>(s1_ste, GuestAddress(strtab_base))
+            .unwrap();
+        mem.memory()
+            .write_obj::<u64>(s1_ste, GuestAddress(strtab_base + STE_SIZE))
+            .unwrap();
+        // Queue an illegal command before enabling CMDQEN and SMMUEN together.
+        mem.memory()
+            .write_obj::<u64>(0x7f, GuestAddress(TEST_CMDQ_BASE))
+            .unwrap();
+        mem.memory()
+            .write_obj::<u64>(0, GuestAddress(TEST_CMDQ_BASE + 8))
+            .unwrap();
+
+        let backend = RecordingBackend::with_failing_installs(vec![0, 1], vec![0]);
+        let group = || Arc::new(NoopInterrupts) as Arc<dyn InterruptSourceGroup>;
+        let mut smmuv3 = Smmuv3::new(
+            "smmuv3".to_string(),
+            mem,
+            Smmuv3Interrupts {
+                event: group(),
+                gerror: group(),
+                sync: group(),
+                cmdqv_error: None,
+            },
+            Arc::clone(&backend) as Arc<dyn PhysicalIommu>,
+            None,
+            None,
+        );
+        smmuv3.write_reg(CMDQ_BASE, TEST_CMDQ_BASE | 4, 8).unwrap();
+        smmuv3.write_reg(CMDQ_PROD, 1, 4).unwrap();
+        smmuv3.write_reg(STRTAB_BASE, strtab_base, 8).unwrap();
+        smmuv3.write_reg(STRTAB_BASE_CFG, 4, 4).unwrap();
+
+        let err = smmuv3
+            .write_reg(CR0, u64::from(CR0_CMDQEN | CR0_SMMUEN), 4)
+            .unwrap_err();
+        assert_matches!(err, Error::IllegalCommand(0x7f));
+        assert_eq!(
+            backend.take_actions(),
+            vec![
+                StreamAction::Install(0),
+                StreamAction::Blocking(0),
+                StreamAction::Install(1),
+            ]
         );
     }
 }
