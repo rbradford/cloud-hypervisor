@@ -922,24 +922,32 @@ impl IommuMapping {
             ext_map.unmap_all().map_err(Error::ExternalUnmapping)?;
         }
 
-        if bypass && let Some(ext_map) = ext_mapping.get_mut(&endpoint_id) {
-            ext_map
-                .map_identity(guest_memory)
-                .map_err(Error::ExternalMapping)?;
-        }
-
         self.attach_to_domain(endpoint_id, domain_id, bypass)?;
 
-        // If any other mappings exist in the domain for other containers,
-        // make sure to issue these mappings for the new endpoint/container
-        if !bypass
-            && let Some(domain_mappings) = self.domains.read().unwrap().get(&domain_id)
-            && let Some(ext_map) = ext_mapping.get_mut(&endpoint_id)
-        {
-            for (virt_start, addr_map) in &domain_mappings.mappings {
-                ext_map
-                    .map(*virt_start, addr_map.gpa, addr_map.size)
-                    .map_err(Error::ExternalMapping)?;
+        // Replay the mappings of the domain into the backend. If that fails,
+        // reject the request and leave the endpoint detached with nothing
+        // mapped in its backend.
+        if let Some(ext_map) = ext_mapping.get_mut(&endpoint_id) {
+            let result = if bypass {
+                ext_map.map_identity(guest_memory)
+            } else {
+                self.domains
+                    .read()
+                    .unwrap()
+                    .get(&domain_id)
+                    .map_or(Ok(()), |domain| {
+                        domain
+                            .mappings
+                            .iter()
+                            .try_for_each(|(&iova, m)| ext_map.map(iova, m.gpa, m.size))
+                    })
+            };
+            if let Err(e) = result {
+                if let Err(e) = ext_map.unmap_all() {
+                    error!("Failed to remove mappings of endpoint {endpoint_id}: {e:?}");
+                }
+                self.remove_endpoint_from_domain(endpoint_id, domain_id);
+                return Err(Error::ExternalMapping(e));
             }
         }
         Ok(())
@@ -1537,8 +1545,13 @@ impl Iommu {
     ) -> result::Result<(), ExternalDmaMappingError> {
         let mut mappings = self.ext_mapping.lock().unwrap();
         let mut backend = ExternalMapping::new(mapping);
-        if self.mapping.is_endpoint_in_bypass_domain(endpoint_id) {
-            backend.map_identity(&self.guest_memory)?;
+        if self.mapping.is_endpoint_in_bypass_domain(endpoint_id)
+            && let Err(e) = backend.map_identity(&self.guest_memory)
+        {
+            if let Err(e) = backend.unmap_all() {
+                error!("Failed to remove mappings of endpoint {endpoint_id}: {e:?}");
+            }
+            return Err(e);
         }
         mappings.insert(endpoint_id, backend);
         Ok(())
@@ -2157,6 +2170,55 @@ mod tests {
     }
 
     #[test]
+    fn failed_attach_leaves_endpoint_detached_and_unmapped() {
+        struct FailSecondMap {
+            calls: Arc<Mutex<Vec<(&'static str, u64)>>>,
+        }
+
+        impl ExternalDmaMapping for FailSecondMap {
+            fn map(&self, iova: u64, gpa: u64, size: u64) -> Result<(), ExternalDmaMappingError> {
+                let mut calls = self.calls.lock().unwrap();
+                calls.push(("map", iova));
+                if calls.len() == 2 {
+                    return FailingMapping.map(iova, gpa, size);
+                }
+                Ok(())
+            }
+
+            fn unmap(&self, iova: u64, _size: u64) -> Result<(), ExternalDmaMappingError> {
+                self.calls.lock().unwrap().push(("unmap", iova));
+                Ok(())
+            }
+        }
+
+        let mapping = Arc::new(iommu_mapping(&[
+            (0x1000, 0x4000, 0x1000),
+            (0x3000, 0x6000, 0x1000),
+        ]));
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let mut ext_mapping = BTreeMap::from([(
+            7,
+            ExternalMapping::new(Arc::new(FailSecondMap {
+                calls: Arc::clone(&calls),
+            })),
+        )]);
+        let request = VirtioIommuReqAttach {
+            domain: 0,
+            endpoint: 7,
+            ..Default::default()
+        };
+        let (len, status) =
+            process_request(VIRTIO_IOMMU_T_ATTACH, request, &mapping, &mut ext_mapping);
+        assert_eq!(len.unwrap(), TAIL_LEN);
+        assert_eq!(status, VIRTIO_IOMMU_S_DEVERR);
+        assert_eq!(*mapping.endpoints.read().unwrap(), BTreeMap::from([(0, 0)]));
+        assert_eq!(
+            *calls.lock().unwrap(),
+            vec![("map", 0x1000), ("map", 0x3000), ("unmap", 0x1000)]
+        );
+    }
+
+    #[test]
     fn unknown_request_leaves_reply_untouched() {
         let mapping = Arc::new(iommu_mapping(&[]));
         let (len, status) = process_request(
@@ -2350,8 +2412,9 @@ mod tests {
 
         assert_eq!(bypass_attach(&iommu), VIRTIO_IOMMU_S_DEVERR);
         assert!(iommu.mapping.endpoints.read().unwrap().is_empty());
+        assert!(iommu.mapping.domains.read().unwrap().is_empty());
         assert_eq!(*backend.maps.lock().unwrap(), [(0x1000, 0x1000, 0x1000)]);
-        assert!(backend.unmaps.lock().unwrap().is_empty());
+        assert_eq!(*backend.unmaps.lock().unwrap(), [(0x1000, 0x1000)]);
     }
 
     #[test]
