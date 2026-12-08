@@ -560,6 +560,7 @@ impl FwCfg {
 
     fn do_dma(&mut self) {
         let dma_address = self.dma_address;
+        self.dma_address = 0;
         let mut access = FwCfgDmaAccess::new_zeroed();
         // TODO although the name indicates, there is no retry internally: https://github.com/rust-vmm/rust-vmm/issues/43
         // For now, we prefer to fail loudly at least.
@@ -788,16 +789,10 @@ impl BusDevice for FwCfg {
                 error!("fw_cfg: selector register is write-only.");
             }
             (FW_CFG_DATA_OFFSET, _) => self.read_data(data),
-            (FW_CFG_DMA_HI_OFFSET, 4) => {
-                let addr = self.dma_address;
-                let addr_hi = (addr >> 32) as u32;
-                data.copy_from_slice(&addr_hi.to_be_bytes());
-            }
-            (FW_CFG_DMA_LO_OFFSET, 4) => {
-                let addr = self.dma_address;
-                let addr_lo = (addr & 0xffff_ffff) as u32;
-                data.copy_from_slice(&addr_lo.to_be_bytes());
-            }
+            (FW_CFG_DMA_HI_OFFSET, 4) => data.copy_from_slice(&FW_CFG_DMA_SIGNATURE_CONTENT[..4]),
+            (FW_CFG_DMA_LO_OFFSET, 4) => data.copy_from_slice(&FW_CFG_DMA_SIGNATURE_CONTENT[4..]),
+            #[cfg(target_arch = "aarch64")]
+            (FW_CFG_DMA_HI_OFFSET, 8) => data.copy_from_slice(&FW_CFG_DMA_SIGNATURE_CONTENT),
             _ => {
                 debug!(
                     "fw_cfg: read from unknown offset {offset:#x}: {:#x} bytes.",
@@ -896,9 +891,12 @@ mod tests {
             .unwrap();
         restored.read(0, FW_CFG_DATA_OFFSET, &mut data);
         assert_eq!(&data, b"de");
-        let mut address = [0; 4];
-        restored.read(0, FW_CFG_DMA_HI_OFFSET, &mut address);
-        assert_eq!(u32::from_be_bytes(address), 0x1234);
+        assert_eq!(restored.dma_address, 0x1234 << 32);
+        let mut dma_sig = [0; 4];
+        restored.read(0, FW_CFG_DMA_HI_OFFSET, &mut dma_sig);
+        assert_eq!(&dma_sig, &FW_CFG_DMA_SIGNATURE_CONTENT[..4]);
+        restored.read(0, FW_CFG_DMA_LO_OFFSET, &mut dma_sig);
+        assert_eq!(&dma_sig, &FW_CFG_DMA_SIGNATURE_CONTENT[4..]);
         select(&mut restored, FW_CFG_SIGNATURE);
         let mut signature = [0; 4];
         restored.read(0, FW_CFG_DATA_OFFSET, &mut signature);
@@ -1158,6 +1156,7 @@ mod tests {
         }
         let _ = mem.memory().read(&mut data, GuestAddress(code_address));
         assert_eq!(data, code);
+        assert_eq!(fw_cfg.dma_address, 0);
     }
 
     #[test]
