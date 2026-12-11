@@ -1936,7 +1936,7 @@ impl DeviceManager {
 
             if let Some(iommu_device) = iommu_device {
                 let dev_id = self.add_virtio_pci_device(
-                    iommu_device,
+                    Arc::clone(&iommu_device) as Arc<Mutex<dyn virtio_devices::VirtioDevice>>,
                     &None,
                     &iommu_id,
                     0,
@@ -1945,6 +1945,13 @@ impl DeviceManager {
                     None,
                     snapshot,
                 )?;
+                // DMA from the virtio-iommu itself is not translated.
+                iommu_device.lock().unwrap().set_endpoints(
+                    iommu_attached_devices
+                        .iter()
+                        .filter(|&&bdf| bdf != dev_id)
+                        .map(|&bdf| bdf.into()),
+                );
                 self.iommu_attached_devices = Some((dev_id, iommu_attached_devices));
             }
         }
