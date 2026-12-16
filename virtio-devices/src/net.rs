@@ -632,6 +632,7 @@ impl Net {
                 avail_features |= 1 << VIRTIO_NET_F_GUEST_ANNOUNCE;
                 avail_features |= 1 << VIRTIO_NET_F_MAC;
                 avail_features |= 1 << VIRTIO_NET_F_MQ;
+                avail_features |= 1 << VIRTIO_NET_F_MRG_RXBUF;
 
                 let queue_num = num_queues.checked_add(1).ok_or(Error::BadQueueNum)?;
 
