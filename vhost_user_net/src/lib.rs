@@ -248,6 +248,7 @@ impl VhostUserNetBackend {
             | (1 << VIRTIO_NET_F_HOST_UFO)
             | (1 << VIRTIO_NET_F_CTRL_VQ)
             | (1 << VIRTIO_NET_F_MQ)
+            | (1 << VIRTIO_NET_F_MRG_RXBUF)
             | (1 << VIRTIO_F_NOTIFY_ON_EMPTY)
             | (1 << VIRTIO_F_VERSION_1);
 
