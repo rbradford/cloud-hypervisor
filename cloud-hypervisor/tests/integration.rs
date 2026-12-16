@@ -17,7 +17,7 @@ use std::os::unix::net::UnixListener;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::string::String;
-use std::sync::Mutex;
+use std::sync::{Mutex, mpsc};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use std::{fs, panic, thread};
 
@@ -617,6 +617,114 @@ mod common_parallel {
     fn test_virtio_net_ctrl_queue() {
         let guest = basic_regular_guest!(JAMMY_IMAGE_NAME);
         _test_virtio_net_ctrl_queue(&guest);
+    }
+
+    #[test]
+    fn test_virtio_net_mergeable_rx_buffers() {
+        const PORT: u16 = 5002;
+        const VIRTIO_NET_F_GUEST_TSO4: usize = 7;
+        const VIRTIO_NET_F_MRG_RXBUF: usize = 15;
+
+        let guest = basic_regular_guest!(JAMMY_IMAGE_NAME);
+        let net_params = format!(
+            "{},offload_csum=on,offload_tso=on",
+            guest.default_net_string()
+        );
+
+        let mut cmd = GuestCommand::new(&guest);
+        cmd.default_cpus()
+            .default_memory()
+            .default_kernel_cmdline()
+            .args(["--net", net_params.as_str()])
+            .capture_output()
+            .default_disks();
+
+        let mut child = cmd.spawn().unwrap();
+
+        #[cfg(target_arch = "aarch64")]
+        let iface = "enp0s4";
+        #[cfg(target_arch = "x86_64")]
+        let iface = "ens4";
+
+        let r = panic::catch_unwind(|| {
+            guest.wait_vm_boot().unwrap();
+
+            let features = guest
+                .ssh_command(&format!("cat /sys/class/net/{iface}/device/features"))
+                .unwrap();
+            let features = features.trim().as_bytes();
+            assert_eq!(features.get(VIRTIO_NET_F_GUEST_TSO4), Some(&b'1'));
+            assert_eq!(features.get(VIRTIO_NET_F_MRG_RXBUF), Some(&b'1'));
+
+            let read_stat = |name: &str| -> u64 {
+                guest
+                    .ssh_command(&format!("cat /sys/class/net/{iface}/statistics/{name}"))
+                    .unwrap()
+                    .trim()
+                    .parse()
+                    .unwrap()
+            };
+            let rx_packets_before = read_stat("rx_packets");
+            let rx_bytes_before = read_stat("rx_bytes");
+
+            let guest_ip = guest.network.guest_ip0.clone();
+            let (hash_tx, hash_rx) = mpsc::channel();
+            let receiver = thread::spawn(move || {
+                let res = ssh_command_ip_with_auth(
+                    &format!("timeout 60 nc -l {PORT} | sha256sum"),
+                    &default_guest_auth(),
+                    &guest_ip,
+                    Some(Duration::from_secs(60)),
+                );
+                let _ = hash_tx.send(res);
+            });
+
+            let addr = format!("{}:{PORT}", guest.network.guest_ip0);
+            let mut stream = None;
+            assert!(wait_until(Duration::from_secs(30), || {
+                stream = TcpStream::connect(&addr).ok();
+                stream.is_some()
+            }));
+            let mut stream = stream.unwrap();
+            stream
+                .set_write_timeout(Some(Duration::from_secs(30)))
+                .unwrap();
+            stream.write_all(&integrity_chunk()).unwrap();
+            drop(stream);
+
+            let hash = hash_rx
+                .recv_timeout(Duration::from_secs(60))
+                .expect("timed out waiting for guest receiver")
+                .unwrap();
+            receiver.join().unwrap();
+            assert!(
+                hash.trim().starts_with(INTEGRITY_CHUNK_SHA256),
+                "unexpected sha256: {hash}"
+            );
+
+            let rx_packets_delta = read_stat("rx_packets") - rx_packets_before;
+            let rx_bytes_delta = read_stat("rx_bytes") - rx_bytes_before;
+            assert!(rx_packets_delta > 0);
+            assert!(rx_bytes_delta >= INTEGRITY_CHUNK_SIZE as u64);
+            // Average received frame size above one 4 KiB page confirms GSO
+            // frames merged across multiple RX buffers.
+            assert!(
+                rx_bytes_delta / rx_packets_delta > 4096,
+                "expected GSO frames across merged buffers \
+                 (bytes={rx_bytes_delta}, packets={rx_packets_delta})"
+            );
+            assert_eq!(read_stat("rx_length_errors"), 0);
+            assert_eq!(read_stat("rx_frame_errors"), 0);
+        });
+
+        kill_child(&mut child);
+        let output = child.wait_with_output().unwrap();
+        handle_child_output(r, &output);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            !stderr.contains("dropping truncated frame"),
+            "VMM dropped truncated RX frames:\n{stderr}"
+        );
     }
 
     #[test]
