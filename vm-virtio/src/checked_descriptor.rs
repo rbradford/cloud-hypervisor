@@ -62,7 +62,7 @@ impl CheckedDescriptor {
             None => desc_addr,
         };
 
-        if !memory.check_range(addr, desc_len) {
+        if memory.get_slice(addr, desc_len).is_err() && !memory.check_range(addr, desc_len) {
             return Err(CheckedDescriptorError::InvalidAddress(desc_addr));
         }
 
