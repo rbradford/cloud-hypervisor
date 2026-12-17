@@ -381,6 +381,35 @@ pub trait QueueExt: QueueT {
 
         Ok(true)
     }
+
+    /// Enable available buffer notifications for descriptors added past
+    /// `seen_avail_idx` (rather than `next_avail`), returning `true` if the
+    /// driver already advanced `avail.idx` concurrently.
+    fn enable_notification_at<M: GuestMemoryBackend>(
+        &self,
+        mem: &M,
+        seen_avail_idx: u16,
+    ) -> Result<bool, virtio_queue::Error> {
+        let used_ring = GuestAddress(self.used_ring());
+        if self.event_idx_enabled() {
+            let avail_event_offset =
+                VIRTQ_USED_RING_HEADER_SIZE + u64::from(self.size()) * VIRTQ_USED_ELEMENT_SIZE;
+            let avail_event_addr = used_ring
+                .checked_add(avail_event_offset)
+                .ok_or(virtio_queue::Error::AddressOverflow)?;
+            mem.store(
+                u16::to_le(seen_avail_idx),
+                avail_event_addr,
+                Ordering::Relaxed,
+            )
+            .map_err(virtio_queue::Error::GuestMemory)?;
+        } else {
+            mem.store(0u16, used_ring, Ordering::Relaxed)
+                .map_err(virtio_queue::Error::GuestMemory)?;
+        }
+        fence(Ordering::SeqCst);
+        Ok(self.avail_idx(mem, Ordering::Relaxed)?.0 != seen_avail_idx)
+    }
 }
 
 impl QueueExt for Queue {}
@@ -851,5 +880,26 @@ mod tests {
                 "used_event={used_event}"
             );
         }
+    }
+
+    #[test]
+    fn enable_notification_at_arms_avail_event_and_checks_progress() {
+        let mem = TestMmap::from_ranges(&[(GuestAddress(0), 128 * 1024)]).unwrap();
+        let guest_vq = GuestQ::new(GuestAddress(0x1_0000), &mem, 4);
+        let mut queue = guest_vq.create_queue();
+
+        guest_vq.avail.idx.set(u16::to_le(2));
+        guest_vq.used.flags.set(u16::to_le(1));
+        assert!(!queue.enable_notification_at(&mem, 2).unwrap());
+        assert_eq!(u16::from_le(guest_vq.used.flags.get()), 0);
+        assert!(queue.enable_notification_at(&mem, 1).unwrap());
+
+        queue.set_event_idx(true);
+        assert!(!queue.enable_notification_at(&mem, 2).unwrap());
+        assert_eq!(u16::from_le(guest_vq.used.event.get()), 2);
+
+        guest_vq.avail.idx.set(u16::to_le(3));
+        assert!(queue.enable_notification_at(&mem, 2).unwrap());
+        assert_eq!(u16::from_le(guest_vq.used.event.get()), 2);
     }
 }
