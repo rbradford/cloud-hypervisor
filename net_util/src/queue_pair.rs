@@ -22,7 +22,7 @@ use virtio_bindings::virtio_net::{
 use virtio_queue::{Queue, QueueOwnedT, QueueT};
 use vm_memory::bitmap::{Bitmap, MS};
 use vm_memory::{GuestMemoryBackend, VolatileSlice};
-use vm_virtio::checked_descriptor::{CheckedDescriptorError, DescriptorChainExt};
+use vm_virtio::checked_descriptor::{CheckedDescriptorError, DescriptorChainExt, QueueExt};
 use vm_virtio::{AccessPlatform, AccessType};
 
 use super::{Tap, register_listener, unregister_listener, vnet_hdr_len};
@@ -344,7 +344,7 @@ impl RxVirtio {
                 Ok(parsed) => parsed,
                 Err(e) => {
                     queue
-                        .add_used(desc_chain.memory(), desc_chain.head_index(), 0)
+                        .add_used_batch(mem, &[(desc_chain.head_index(), 0)])
                         .map_err(NetQueuePairError::QueueAddUsed)?;
                     let _ = queue.enable_notification(mem);
                     return Err(e);
@@ -422,7 +422,7 @@ impl RxVirtio {
                     Ok(sub) => sub.copy_from(&remaining[..copied]),
                     Err(e) => {
                         queue
-                            .add_used(desc_chain.memory(), desc_chain.head_index(), 0)
+                            .add_used_batch(mem, &[(desc_chain.head_index(), 0)])
                             .map_err(NetQueuePairError::QueueAddUsed)?;
                         let _ = queue.enable_notification(mem);
                         return Err(NetQueuePairError::GuestMemory(e.into()));
@@ -450,7 +450,7 @@ impl RxVirtio {
             }
 
             queue
-                .add_used(desc_chain.memory(), desc_chain.head_index(), len)
+                .add_used_batch(mem, &[(desc_chain.head_index(), len)])
                 .map_err(NetQueuePairError::QueueAddUsed)?;
 
             used_in_call += 1;
@@ -573,6 +573,7 @@ impl NetQueuePair {
         mem: &M,
         queue: &mut Queue,
     ) -> Result<bool, NetQueuePairError> {
+        let old_used = queue.next_used();
         self.rx_desc_avail = !self.rx.process_desc_chain(
             mem,
             &self.tap,
@@ -609,7 +610,7 @@ impl NetQueuePair {
         self.rx.counter_frames = Wrapping(0);
 
         queue
-            .needs_notification(mem)
+            .needs_notification_since(mem, old_used)
             .map_err(NetQueuePairError::QueueNeedsNotification)
     }
 }
