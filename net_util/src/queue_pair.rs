@@ -315,6 +315,8 @@ impl RxVirtio {
     ) -> Result<bool, NetQueuePairError> {
         let mut exhausted_descs = true;
         let mut rate_limit_reached = false;
+        let batch_budget = usize::from(queue.size() / 2).max(1);
+        let mut used_in_call = 0usize;
         queue
             .disable_notification(mem)
             .map_err(NetQueuePairError::QueueDisableNotification)?;
@@ -335,7 +337,7 @@ impl RxVirtio {
                 }
                 break;
             };
-            if rate_limit_reached {
+            if rate_limit_reached || used_in_call >= batch_budget {
                 exhausted_descs = false;
                 queue.go_to_previous_position();
                 break;
@@ -460,6 +462,8 @@ impl RxVirtio {
             queue
                 .add_used(desc_chain.memory(), desc_chain.head_index(), len)
                 .map_err(NetQueuePairError::QueueAddUsed)?;
+
+            used_in_call += 1;
         }
 
         Ok(exhausted_descs)
@@ -1005,5 +1009,38 @@ mod tests {
                 CheckedDescriptorError::InvalidAddress(GuestAddress(OOB_ADDR))
             ))
         );
+    }
+
+    #[test]
+    fn rx_yields_after_half_queue_batch_while_buffers_remain() {
+        let mem = test_mem(TEST_MEM_SIZE);
+        let guest_vq = vm_virtio::queue::testing::VirtQueue::new(GuestAddress(0), &mem, 16);
+        let write = VRING_DESC_F_WRITE as u16;
+        for i in 0..12u16 {
+            guest_vq.dtable[usize::from(i)].set(0x10000 + u64::from(i) * 0x1000, 64, write, 0);
+            guest_vq.avail.ring[usize::from(i)].set(u16::to_le(i));
+        }
+        guest_vq.avail.idx.set(u16::to_le(12));
+        let mut queue = guest_vq.create_queue();
+        let (tap, peer) = test_tap();
+        let mut rx = RxVirtio::new();
+
+        for _ in 0..12 {
+            peer.send(&[0xaa; 32]).unwrap();
+        }
+
+        // First call yields after half the ring (8 of 16) with TAP still armed.
+        let exhausted = rx
+            .process_desc_chain(&mem, &tap, &mut queue, &mut None, None)
+            .unwrap();
+        assert!(!exhausted);
+        assert_eq!(queue.next_used(), 8);
+
+        // Second call drains the remaining 4 buffers and exhausts the ring.
+        let exhausted = rx
+            .process_desc_chain(&mem, &tap, &mut queue, &mut None, None)
+            .unwrap();
+        assert!(exhausted);
+        assert_eq!(queue.next_used(), 12);
     }
 }
