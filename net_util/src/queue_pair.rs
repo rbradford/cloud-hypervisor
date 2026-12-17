@@ -519,20 +519,24 @@ impl<'a, M: GuestMemoryBackend> RxBuffers<'a, M> {
 pub struct RxVirtio {
     pub counter_bytes: Wrapping<u64>,
     pub counter_frames: Wrapping<u64>,
-}
-
-impl Default for RxVirtio {
-    fn default() -> Self {
-        Self::new()
-    }
+    #[allow(dead_code)]
+    acked_features: u64,
+    #[allow(dead_code)]
+    mtu: Option<u16>,
 }
 
 impl RxVirtio {
-    pub fn new() -> Self {
+    pub fn new(acked_features: u64, mtu: Option<u16>) -> Self {
         RxVirtio {
             counter_bytes: Wrapping(0),
             counter_frames: Wrapping(0),
+            acked_features,
+            mtu,
         }
+    }
+
+    pub fn set_acked_features(&mut self, acked_features: u64) {
+        self.acked_features = acked_features;
     }
 
     pub fn process_desc_chain<M: GuestMemoryBackend>(
@@ -1020,7 +1024,7 @@ mod tests {
         // readv() writes into guest memory through raw pointers, which the
         // vm-memory dirty bitmap cannot see. The device must mark those bytes
         // itself, or a live migration never resends them.
-        RxVirtio::new()
+        RxVirtio::new(0, None)
             .process_desc_chain(&mem, &tap, &mut queue, &mut None, None)
             .unwrap();
 
@@ -1068,7 +1072,7 @@ mod tests {
                 vq.used().idx().store(15);
                 let (tap, peer) = test_tap();
                 peer.send(&vec![0xab; packet_len]).unwrap();
-                let mut rx = RxVirtio::new();
+                let mut rx = RxVirtio::new(0, None);
                 rx.process_desc_chain(&mem, &tap, &mut queue, &mut None, None)
                     .unwrap();
 
@@ -1121,7 +1125,8 @@ mod tests {
         let (tap, peer) = test_tap();
         peer.send(&[0xab; 100]).unwrap();
 
-        let result = RxVirtio::new().process_desc_chain(&mem, &tap, &mut queue, &mut None, None);
+        let result =
+            RxVirtio::new(0, None).process_desc_chain(&mem, &tap, &mut queue, &mut None, None);
 
         assert_matches!(result, Err(NetQueuePairError::DescriptorInvalidHeader));
         // The device must not write num_buffers past the one byte it was given
@@ -1165,8 +1170,13 @@ mod tests {
             &mem,
             &[(0x10000, vnet_hdr_len() as u32, write), (0, 0, write)],
         );
-        let res =
-            RxVirtio::new().process_desc_chain(&mem, &tap, &mut queue, &mut None, Some(&platform));
+        let res = RxVirtio::new(0, None).process_desc_chain(
+            &mem,
+            &tap,
+            &mut queue,
+            &mut None,
+            Some(&platform),
+        );
         assert_matches!(
             res,
             Err(NetQueuePairError::InvalidDescriptor(
@@ -1192,7 +1202,8 @@ mod tests {
         );
 
         let mut queue = setup_chain_queue(&mem, &[(OOB_ADDR, 4, VRING_DESC_F_WRITE as u16)]);
-        let res = RxVirtio::new().process_desc_chain(&mem, &tap, &mut queue, &mut None, None);
+        let res =
+            RxVirtio::new(0, None).process_desc_chain(&mem, &tap, &mut queue, &mut None, None);
         assert_matches!(
             res,
             Err(NetQueuePairError::InvalidDescriptor(
@@ -1209,7 +1220,7 @@ mod tests {
         let mem = test_mem(TEST_MEM_SIZE);
         let mut queue = setup_chain_queue(&mem, &[(BUF, BUF_LEN, VRING_DESC_F_WRITE as u16)]);
         let (tap, peer) = test_tap();
-        let mut rx = RxVirtio::new();
+        let mut rx = RxVirtio::new(0, None);
 
         // A 76 byte frame overflows the 32 byte buffer into the sentinel and
         // must be dropped without consuming the buffer.
@@ -1249,7 +1260,7 @@ mod tests {
         guest_vq.avail.idx.set(u16::to_le(12));
         let mut queue = guest_vq.create_queue();
         let (tap, peer) = test_tap();
-        let mut rx = RxVirtio::new();
+        let mut rx = RxVirtio::new(0, None);
 
         for _ in 0..12 {
             peer.send(&[0xaa; 32]).unwrap();
@@ -1286,7 +1297,7 @@ mod tests {
         guest_vq.avail.idx.set(u16::to_le(1));
         let mut queue = guest_vq.create_queue();
         let (tap, _peer) = test_tap();
-        let mut rx = RxVirtio::new();
+        let mut rx = RxVirtio::new(0, None);
 
         let res = rx.process_desc_chain(&mem, &tap, &mut queue, &mut None, None);
         assert_matches!(res, Err(NetQueuePairError::DescriptorChainTooLong));

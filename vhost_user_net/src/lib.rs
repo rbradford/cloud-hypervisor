@@ -122,13 +122,14 @@ impl VhostUserNetThread {
     fn new(tap: Tap) -> Result<Self> {
         // Only an enabled queue pair drains its TAP queue, so start detached.
         associate_taps(slice::from_ref(&tap), 0).map_err(Error::SetTapQueue)?;
+        let mtu = tap.mtu().ok().and_then(|m| u16::try_from(m).ok());
         Ok(VhostUserNetThread {
             tap_attached: false,
             kill_evt: EventFd::new(EFD_NONBLOCK).map_err(Error::CreateKillEventFd)?,
             net: NetQueuePair {
                 tap_for_write_epoll: tap.clone(),
                 tap,
-                rx: RxVirtio::new(),
+                rx: RxVirtio::new(0, mtu),
                 tx: TxVirtio::new(0),
                 rx_tap_listening: false,
                 tx_tap_listening: false,
@@ -294,12 +295,9 @@ impl VhostUserBackendMut for VhostUserNetBackend {
 
     fn acked_features(&mut self, features: u64) {
         for thread in &mut self.threads {
-            thread
-                .get_mut()
-                .unwrap()
-                .net
-                .tx
-                .set_acked_features(features);
+            let net = &mut thread.get_mut().unwrap().net;
+            net.rx.set_acked_features(features);
+            net.tx.set_acked_features(features);
         }
     }
 

@@ -971,8 +971,9 @@ impl VirtioDevice for Net {
         }
 
         let mut taps = self.taps.clone();
+        let mtu = (self.config.mtu != 0).then_some(self.config.mtu);
         for i in 0..queues.len() / 2 {
-            let rx = RxVirtio::new();
+            let rx = RxVirtio::new(self.common.acked_features, mtu);
             let tx = TxVirtio::new(self.common.acked_features);
             let rx_tap_listening = false;
 
