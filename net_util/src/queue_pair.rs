@@ -138,12 +138,24 @@ impl TxVirtio {
     ) -> Result<bool, NetQueuePairError> {
         let mut retry_write = false;
         let mut rate_limit_reached = false;
+        queue
+            .disable_notification(mem)
+            .map_err(NetQueuePairError::QueueDisableNotification)?;
 
         loop {
             let mut iter = queue
                 .iter(mem)
                 .map_err(NetQueuePairError::QueueIteratorFailed)?;
             let Some(mut desc_chain) = iter.next() else {
+                if queue
+                    .enable_notification(mem)
+                    .map_err(NetQueuePairError::QueueEnableNotification)?
+                {
+                    queue
+                        .disable_notification(mem)
+                        .map_err(NetQueuePairError::QueueDisableNotification)?;
+                    continue;
+                }
                 break;
             };
             if rate_limit_reached {
@@ -200,6 +212,7 @@ impl TxVirtio {
                     queue
                         .add_used(desc_chain.memory(), desc_chain.head_index(), 0)
                         .map_err(NetQueuePairError::QueueAddUsed)?;
+                    let _ = queue.enable_notification(mem);
                     return Err(e);
                 }
             };
@@ -266,13 +279,6 @@ impl TxVirtio {
             queue
                 .add_used(desc_chain.memory(), desc_chain.head_index(), 0)
                 .map_err(NetQueuePairError::QueueAddUsed)?;
-
-            if !queue
-                .enable_notification(mem)
-                .map_err(NetQueuePairError::QueueEnableNotification)?
-            {
-                break;
-            }
         }
 
         Ok(retry_write)
@@ -309,12 +315,24 @@ impl RxVirtio {
     ) -> Result<bool, NetQueuePairError> {
         let mut exhausted_descs = true;
         let mut rate_limit_reached = false;
+        queue
+            .disable_notification(mem)
+            .map_err(NetQueuePairError::QueueDisableNotification)?;
 
         loop {
             let mut iter = queue
                 .iter(mem)
                 .map_err(NetQueuePairError::QueueIteratorFailed)?;
             let Some(mut desc_chain) = iter.next() else {
+                if queue
+                    .enable_notification(mem)
+                    .map_err(NetQueuePairError::QueueEnableNotification)?
+                {
+                    queue
+                        .disable_notification(mem)
+                        .map_err(NetQueuePairError::QueueDisableNotification)?;
+                    continue;
+                }
                 break;
             };
             if rate_limit_reached {
@@ -364,6 +382,7 @@ impl RxVirtio {
                     queue
                         .add_used(desc_chain.memory(), desc_chain.head_index(), 0)
                         .map_err(NetQueuePairError::QueueAddUsed)?;
+                    let _ = queue.enable_notification(mem);
                     return Err(e);
                 }
             };
@@ -420,6 +439,7 @@ impl RxVirtio {
                 queue
                     .add_used(desc_chain.memory(), desc_chain.head_index(), 0)
                     .map_err(NetQueuePairError::QueueAddUsed)?;
+                let _ = queue.enable_notification(mem);
                 return Err(NetQueuePairError::GuestMemory(e));
             }
 
@@ -440,13 +460,6 @@ impl RxVirtio {
             queue
                 .add_used(desc_chain.memory(), desc_chain.head_index(), len)
                 .map_err(NetQueuePairError::QueueAddUsed)?;
-
-            if !queue
-                .enable_notification(mem)
-                .map_err(NetQueuePairError::QueueEnableNotification)?
-            {
-                break;
-            }
         }
 
         Ok(exhausted_descs)
@@ -479,6 +492,8 @@ pub enum NetQueuePairError {
     InvalidDescriptor(#[source] CheckedDescriptorError),
     #[error("Failed to determine if queue needed notification")]
     QueueNeedsNotification(#[source] virtio_queue::Error),
+    #[error("Failed to disable notification on the queue")]
+    QueueDisableNotification(#[source] virtio_queue::Error),
     #[error("Failed to enable notification on the queue")]
     QueueEnableNotification(#[source] virtio_queue::Error),
     #[error("Failed to add used index to the queue")]
