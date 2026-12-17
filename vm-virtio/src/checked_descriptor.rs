@@ -5,14 +5,21 @@
 //! Centralized descriptor validation for virtio devices.
 
 use std::io;
+use std::num::Wrapping;
 use std::ops::Deref;
+use std::sync::atomic::{Ordering, fence};
 
 use thiserror::Error;
 use virtio_queue::desc::split::Descriptor;
 use virtio_queue::{DescriptorChain, Queue, QueueT};
-use vm_memory::{GuestAddress, GuestMemoryBackend};
+use vm_memory::{Address, Bytes, GuestAddress, GuestMemoryBackend};
 
 use crate::{AccessPlatform, AccessType};
+
+const VIRTQ_USED_RING_HEADER_SIZE: u64 = 4;
+const VIRTQ_USED_ELEMENT_SIZE: u64 = 8;
+const VIRTQ_AVAIL_RING_HEADER_SIZE: u64 = 4;
+const VIRTQ_AVAIL_ELEMENT_SIZE: u64 = 2;
 
 #[derive(Debug, Error)]
 pub enum CheckedDescriptorError {
@@ -217,7 +224,7 @@ where
     }
 }
 
-/// Checked descriptor chain access for a virtio queue.
+/// Checked descriptor chain access and batch used ring operations for a virtio queue.
 pub trait QueueExt: QueueT {
     /// Pop one chain and validate its descriptors as they are consumed.
     fn pop_checked_chain<'a, M>(
@@ -236,6 +243,97 @@ pub trait QueueExt: QueueT {
             access_type,
             done: false,
         })
+    }
+
+    /// Write all `(head_index, len)` entries to the used ring and advance
+    /// `used.idx` once with release ordering so a polling driver observes all
+    /// buffers of a multi buffer packet together.
+    ///
+    /// This updates `next_used` via `QueueT::set_next_used()` without
+    /// incrementing `Queue`'s private `num_added` counter, so callers must
+    /// pair it with [`QueueExt::needs_notification_since()`] rather than
+    /// `QueueT::needs_notification()`.
+    fn add_used_batch<M: GuestMemoryBackend>(
+        &mut self,
+        mem: &M,
+        entries: &[(u16, u32)],
+    ) -> Result<(), virtio_queue::Error> {
+        if entries.is_empty() {
+            return Ok(());
+        }
+
+        let queue_size = self.size();
+        if queue_size == 0 || entries.len() > usize::from(queue_size) {
+            return Err(virtio_queue::Error::InvalidSize);
+        }
+        for &(head_index, _) in entries {
+            if head_index >= queue_size {
+                return Err(virtio_queue::Error::InvalidDescriptorIndex);
+            }
+        }
+
+        let used_ring = GuestAddress(self.used_ring());
+        let ring_size =
+            VIRTQ_USED_RING_HEADER_SIZE + u64::from(queue_size) * VIRTQ_USED_ELEMENT_SIZE;
+        used_ring
+            .checked_add(ring_size)
+            .ok_or(virtio_queue::Error::AddressOverflow)?;
+
+        let mut slot = self.next_used() % queue_size;
+        for &(head_index, len) in entries {
+            let offset = VIRTQ_USED_RING_HEADER_SIZE + u64::from(slot) * VIRTQ_USED_ELEMENT_SIZE;
+            let mut elem = [0u8; 8];
+            elem[..4].copy_from_slice(&u32::from(head_index).to_le_bytes());
+            elem[4..].copy_from_slice(&len.to_le_bytes());
+            mem.write_slice(&elem, used_ring.unchecked_add(offset))
+                .map_err(virtio_queue::Error::GuestMemory)?;
+            slot = (slot + 1) % queue_size;
+        }
+
+        let updated = Wrapping(self.next_used()) + Wrapping(entries.len() as u16);
+        mem.store(
+            u16::to_le(updated.0),
+            used_ring.unchecked_add(2),
+            Ordering::Release,
+        )
+        .map_err(virtio_queue::Error::GuestMemory)?;
+
+        self.set_next_used(updated.0);
+        Ok(())
+    }
+
+    /// Check whether the driver needs a used buffer notification for entries
+    /// added since `old_used`. Pair with [`QueueExt::add_used_batch()`] rather
+    /// than `QueueT::needs_notification()`.
+    fn needs_notification_since<M: GuestMemoryBackend>(
+        &self,
+        mem: &M,
+        old_used: u16,
+    ) -> Result<bool, virtio_queue::Error> {
+        let used_idx = Wrapping(self.next_used());
+        let old_used = Wrapping(old_used);
+        if used_idx == old_used {
+            return Ok(false);
+        }
+
+        fence(Ordering::SeqCst);
+
+        if self.event_idx_enabled() {
+            let used_event_offset =
+                VIRTQ_AVAIL_RING_HEADER_SIZE + u64::from(self.size()) * VIRTQ_AVAIL_ELEMENT_SIZE;
+            let used_event_addr = GuestAddress(self.avail_ring())
+                .checked_add(used_event_offset)
+                .ok_or(virtio_queue::Error::AddressOverflow)?;
+            let used_event = mem
+                .load(used_event_addr, Ordering::Relaxed)
+                .map(u16::from_le)
+                .map(Wrapping)
+                .map_err(virtio_queue::Error::GuestMemory)?;
+
+            return Ok(used_idx - used_event - Wrapping(1) < used_idx - old_used);
+        }
+
+        Ok(true)
     }
 }
 
@@ -639,5 +737,73 @@ mod tests {
             CheckedDescriptor::new(empty_desc, &mem, Some(&ap), AccessType::Read),
             Err(CheckedDescriptorError::ZeroLength(GuestAddress(0x6000)))
         );
+    }
+
+    #[test]
+    fn add_used_batch_writes_entries_across_ring_wrap() {
+        let mem = TestMmap::from_ranges(&[(GuestAddress(0), 128 * 1024)]).unwrap();
+        let guest_vq = GuestQ::new(GuestAddress(0x1_0000), &mem, 4);
+        let mut queue = guest_vq.create_queue();
+        queue.set_next_used(3);
+        guest_vq.used.idx.set(u16::to_le(3));
+
+        // Reject batches larger than the ring or with an out of bounds head
+        // index without modifying the ring.
+        assert_matches!(
+            queue.add_used_batch(&mem, &[(0, 1), (1, 1), (2, 1), (3, 1), (0, 1)]),
+            Err(virtio_queue::Error::InvalidSize)
+        );
+        assert_matches!(
+            queue.add_used_batch(&mem, &[(3, 32), (4, 16)]),
+            Err(virtio_queue::Error::InvalidDescriptorIndex)
+        );
+        assert_eq!(queue.next_used(), 3);
+        assert_eq!(u16::from_le(guest_vq.used.idx.get()), 3);
+        assert_eq!(guest_vq.used.ring[3].get().len(), 0);
+
+        queue
+            .add_used_batch(&mem, &[(3, 32), (0, 32), (1, 12)])
+            .unwrap();
+        assert_eq!(queue.next_used(), 6);
+        assert_eq!(u16::from_le(guest_vq.used.idx.get()), 6);
+        for (slot, id, len) in [(3, 3, 32), (0, 0, 32), (1, 1, 12)] {
+            let elem = guest_vq.used.ring[slot].get();
+            assert_eq!((elem.id(), elem.len()), (id, len));
+        }
+    }
+
+    #[test]
+    fn needs_notification_since_handles_batch_and_wrap() {
+        let mem = TestMmap::from_ranges(&[(GuestAddress(0), 128 * 1024)]).unwrap();
+        let guest_vq = GuestQ::new(GuestAddress(0x1_0000), &mem, 4);
+        let mut queue = guest_vq.create_queue();
+
+        assert!(!queue.needs_notification_since(&mem, 0).unwrap());
+        queue.add_used_batch(&mem, &[(0, 16)]).unwrap();
+        assert!(queue.needs_notification_since(&mem, 0).unwrap());
+
+        queue.set_event_idx(true);
+        assert!(!queue.needs_notification_since(&mem, 1).unwrap());
+
+        queue.set_next_used(u16::MAX);
+        let old_used = queue.next_used();
+        queue
+            .add_used_batch(&mem, &[(0, 32), (1, 32), (2, 12)])
+            .unwrap();
+
+        for (used_event, expected) in [
+            (u16::MAX - 1, false),
+            (u16::MAX, true),
+            (0, true),
+            (1, true),
+            (2, false),
+        ] {
+            guest_vq.avail.event.set(u16::to_le(used_event));
+            assert_eq!(
+                queue.needs_notification_since(&mem, old_used).unwrap(),
+                expected,
+                "used_event={used_event}"
+            );
+        }
     }
 }
