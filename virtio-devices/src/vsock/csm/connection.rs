@@ -642,6 +642,7 @@ where
 
     /// Check if there is an expiry (kill) timer set for this connection, sometime in the
     /// future.
+    #[cfg(test)]
     pub(crate) fn will_expire(&self) -> bool {
         match self.expiry {
             None => false,
@@ -651,6 +652,7 @@ where
 
     /// Check if this connection needs to be scheduled for forceful termination, due to its
     /// kill timer having expired.
+    #[cfg(test)]
     pub(crate) fn has_expired(&self) -> bool {
         match self.expiry {
             None => false,
