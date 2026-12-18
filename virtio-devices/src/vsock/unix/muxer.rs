@@ -1012,7 +1012,13 @@ impl VsockMuxer {
                 break;
             }
             self.expiries.pop_first();
-            self.kill_connection(key);
+            if let Some(ConnectionEntry::Live(conn)) = self.conn_map.get(&key)
+                && conn.is_unsent_local_init()
+            {
+                self.remove_connection(key);
+            } else {
+                self.kill_connection(key);
+            }
         }
     }
 
@@ -2021,6 +2027,46 @@ mod tests {
         ctx.recv();
         assert_eq!(ctx.pkt.op(), uapi::VSOCK_OP_RST);
         assert!(ctx.muxer.conn_map.is_empty());
+    }
+
+    #[test]
+    fn test_local_init_expiry_before_and_after_request() {
+        let mut ctx = MuxerTestContext::new("local_init_expiry");
+        let mut sent = UnixStream::connect(&ctx.muxer.host_sock_path).unwrap();
+        sent.set_nonblocking(true).unwrap();
+        ctx.notify_muxer();
+        sent.write_all(b"CONNECT 7\n").unwrap();
+        ctx.notify_muxer();
+        ctx.recv();
+        assert_eq!(ctx.pkt.op(), uapi::VSOCK_OP_REQUEST);
+        let sent_port = ctx.pkt.src_port();
+
+        let mut unsent = UnixStream::connect(&ctx.muxer.host_sock_path).unwrap();
+        unsent.set_nonblocking(true).unwrap();
+        ctx.notify_muxer();
+        unsent.write_all(b"CONNECT 8\n").unwrap();
+        ctx.notify_muxer();
+        let unsent_port = ctx.muxer.local_port_last;
+
+        assert_eq!(ctx.muxer.expiries.len(), 2);
+        let last_deadline = ctx.muxer.expiries.last().unwrap().0;
+        ctx.muxer.expire_connections(last_deadline);
+
+        // Both host sockets close immediately on expiry.
+        assert_eq!(sent.read(&mut [0]).unwrap(), 0);
+        assert_eq!(unsent.read(&mut [0]).unwrap(), 0);
+        assert_eq!(ctx.count_epoll_listeners(), (0, 0));
+        assert!(ctx.muxer.expiries.is_empty());
+
+        // The unsent connection is removed outright while the sent one keeps its port until RST.
+        assert!(!ctx.muxer.local_port_map.contains_key(&unsent_port));
+        assert_eq!(ctx.muxer.local_port_map.get(&sent_port), Some(&7));
+        ctx.recv();
+        assert_eq!(ctx.pkt.op(), uapi::VSOCK_OP_RST);
+        assert_eq!(ctx.pkt.src_port(), sent_port);
+        assert_eq!(ctx.pkt.dst_port(), 7);
+        assert!(ctx.muxer.conn_map.is_empty());
+        assert_matches!(ctx.muxer.recv_pkt(&mut ctx.pkt), Err(VsockError::NoData));
     }
 
     #[test]
