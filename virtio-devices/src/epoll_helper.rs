@@ -11,6 +11,7 @@
 use std::error::Error as StdError;
 use std::fs::File;
 use std::os::unix::io::{AsRawFd, FromRawFd, RawFd};
+use std::time::Duration;
 use std::{io, result};
 
 use log::debug;
@@ -60,14 +61,18 @@ pub trait EpollHelperHandler {
         event: &epoll::Event,
     ) -> Result<(), EpollHelperError>;
 
-    // This method is only invoked if the EpollHelper was configured to call
-    // epoll_wait() with a valid timeout (different from -1), meaning the call
-    // won't block forever. When the timeout is reached, and if no even has been
-    // triggered, this function will be called to let the implementation decide
-    // how to interpret such situation. By default, it provides a no-op
+    // Invoked when `epoll_wait()` times out without any events, or before dispatching a device
+    // event when `next_timeout()` reports `Some(Duration::ZERO)`. By default, it provides a no-op
     // implementation.
     fn handle_timeout(&mut self, _helper: &mut EpollHelper) -> Result<(), EpollHelperError> {
         Ok(())
+    }
+
+    /// Return a dynamic `epoll_wait` timeout, overriding the static timeout passed to
+    /// `run_with_timeout` when `Some`. Returning `Some(Duration::ZERO)` runs `handle_timeout`
+    /// immediately before dispatching device events or when no events are ready.
+    fn next_timeout(&self) -> Option<Duration> {
+        None
     }
 
     // In some situations, it might be useful to know the full list of events
@@ -171,8 +176,12 @@ impl EpollHelper {
         pause_common.wait_if_paused();
 
         loop {
+            let wait_timeout = handler
+                .next_timeout()
+                .map_or(timeout, duration_to_epoll_timeout_ms);
+
             let num_events =
-                match epoll::wait(self.epoll_file.as_raw_fd(), timeout, &mut events[..]) {
+                match epoll::wait(self.epoll_file.as_raw_fd(), wait_timeout, &mut events[..]) {
                     Ok(res) => res,
                     Err(e) => {
                         if e.kind() == io::ErrorKind::Interrupted {
@@ -214,6 +223,9 @@ impl EpollHelper {
                         pause_common.wait_if_paused();
                     }
                     _ => {
+                        if handler.next_timeout() == Some(Duration::ZERO) {
+                            handler.handle_timeout(self)?;
+                        }
                         handler.handle_event(self, event)?;
                     }
                 }
@@ -295,5 +307,126 @@ impl EpollHelper {
 impl AsRawFd for EpollHelper {
     fn as_raw_fd(&self) -> RawFd {
         self.epoll_file.as_raw_fd()
+    }
+}
+
+#[cfg(not(fuzzing))]
+fn duration_to_epoll_timeout_ms(duration: Duration) -> i32 {
+    // Round up sub-millisecond remainders so epoll_wait does not spin before the deadline.
+    let ms = duration.as_nanos().div_ceil(1_000_000);
+    i32::try_from(ms).unwrap_or(i32::MAX)
+}
+
+#[cfg(all(test, not(fuzzing)))]
+mod tests {
+    use libc::EFD_NONBLOCK;
+
+    use super::*;
+
+    const DEVICE_EVENT: u16 = EPOLL_HELPER_EVENT_LAST + 1;
+
+    struct DynamicTimeoutHandler {
+        timeout: Option<Duration>,
+        log: Vec<&'static str>,
+        kill_on_timeout: bool,
+        kill_evt: EventFd,
+        device_evt: Option<EventFd>,
+    }
+
+    impl EpollHelperHandler for DynamicTimeoutHandler {
+        fn handle_event(
+            &mut self,
+            _helper: &mut EpollHelper,
+            _event: &epoll::Event,
+        ) -> Result<(), EpollHelperError> {
+            if let Some(evt) = &self.device_evt {
+                let _ = evt.read();
+            }
+            self.log.push("event");
+            self.kill_evt.write(1).unwrap();
+            Ok(())
+        }
+
+        fn next_timeout(&self) -> Option<Duration> {
+            self.timeout
+        }
+
+        fn handle_timeout(&mut self, _helper: &mut EpollHelper) -> Result<(), EpollHelperError> {
+            self.log.push("timeout");
+            self.timeout = None;
+            if self.kill_on_timeout {
+                self.kill_evt.write(1).unwrap();
+            }
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn test_duration_to_epoll_timeout_ms() {
+        assert_eq!(duration_to_epoll_timeout_ms(Duration::ZERO), 0);
+        assert_eq!(duration_to_epoll_timeout_ms(Duration::from_nanos(1)), 1);
+        assert_eq!(duration_to_epoll_timeout_ms(Duration::from_millis(1)), 1);
+        assert_eq!(
+            duration_to_epoll_timeout_ms(Duration::from_millis(1) + Duration::from_nanos(1)),
+            2
+        );
+        assert_eq!(duration_to_epoll_timeout_ms(Duration::MAX), i32::MAX);
+    }
+
+    #[test]
+    fn test_dynamic_timeout_wakes_loop() {
+        let kill_evt = EventFd::new(EFD_NONBLOCK).unwrap();
+        let pause_common = PauseCommon::new(false).unwrap();
+        let mut helper = EpollHelper::new(&kill_evt, pause_common.pause_evt()).unwrap();
+        let mut handler = DynamicTimeoutHandler {
+            timeout: Some(Duration::from_millis(5)),
+            log: Vec::new(),
+            kill_on_timeout: true,
+            kill_evt: kill_evt.try_clone().unwrap(),
+            device_evt: None,
+        };
+
+        helper.run(&pause_common, &mut handler).unwrap();
+        assert_eq!(handler.log, ["timeout"]);
+    }
+
+    #[test]
+    fn test_overdue_timeout_runs_before_device_event() {
+        let kill_evt = EventFd::new(EFD_NONBLOCK).unwrap();
+        let device_evt = EventFd::new(EFD_NONBLOCK).unwrap();
+        let pause_common = PauseCommon::new(false).unwrap();
+        let mut helper = EpollHelper::new(&kill_evt, pause_common.pause_evt()).unwrap();
+        helper
+            .add_event(device_evt.as_raw_fd(), DEVICE_EVENT)
+            .unwrap();
+        device_evt.write(1).unwrap();
+        let mut handler = DynamicTimeoutHandler {
+            timeout: Some(Duration::ZERO),
+            log: Vec::new(),
+            kill_on_timeout: false,
+            kill_evt: kill_evt.try_clone().unwrap(),
+            device_evt: Some(device_evt),
+        };
+
+        helper.run(&pause_common, &mut handler).unwrap();
+        assert_eq!(handler.log, ["timeout", "event"]);
+    }
+
+    #[test]
+    fn test_kill_preempts_overdue_timeout() {
+        let kill_evt = EventFd::new(EFD_NONBLOCK).unwrap();
+        let pause_common = PauseCommon::new(false).unwrap();
+        let mut helper = EpollHelper::new(&kill_evt, pause_common.pause_evt()).unwrap();
+        kill_evt.write(1).unwrap();
+        let mut handler = DynamicTimeoutHandler {
+            timeout: Some(Duration::ZERO),
+            log: Vec::new(),
+            kill_on_timeout: true,
+            kill_evt: kill_evt.try_clone().unwrap(),
+            device_evt: None,
+        };
+
+        helper.run(&pause_common, &mut handler).unwrap();
+        assert!(handler.log.is_empty());
     }
 }
