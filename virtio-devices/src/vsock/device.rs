@@ -11,6 +11,7 @@
 use std::os::unix::io::AsRawFd;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
+use std::time::{Duration, Instant};
 use std::{fs, io, result};
 
 use event_monitor::event;
@@ -374,6 +375,16 @@ where
         }
 
         Ok(())
+    }
+
+    fn next_timeout(&self) -> Option<Duration> {
+        let deadline = self.backend.read().unwrap().next_expiry()?;
+        Some(deadline.saturating_duration_since(Instant::now()))
+    }
+
+    fn handle_timeout(&mut self, helper: &mut EpollHelper) -> result::Result<(), EpollHelperError> {
+        self.backend.write().unwrap().expire(Instant::now());
+        self.rx_and_park(helper)
     }
 }
 
@@ -1001,6 +1012,44 @@ mod tests {
             Some(epoll::Events::EPOLLIN)
         );
         assert!(!ctx.handler.backend_parked);
+    }
+
+    #[test]
+    fn test_backend_expiry_timeout() {
+        let test_ctx = TestContext::new();
+        let mut ctx = test_ctx.create_epoll_handler_context();
+        let mut helper = EpollHelper::new(&ctx.handler.kill_evt, &ctx.handler.pause_evt).unwrap();
+        let fd = ctx.handler.backend.read().unwrap().get_polled_fd();
+        helper.add_event(fd, BACKEND_EVENT).unwrap();
+
+        assert_eq!(ctx.handler.next_timeout(), None);
+
+        // Future deadline maps to the remaining duration until expiry.
+        let now = Instant::now();
+        ctx.handler.backend.write().unwrap().next_expiry = Some(now + Duration::from_secs(5));
+        let remaining = ctx.handler.next_timeout().unwrap();
+        assert!((Duration::from_secs(4)..=Duration::from_secs(5)).contains(&remaining));
+
+        // Overdue deadline saturates to zero and triggers expire() plus RX draining.
+        ctx.handler.backend.write().unwrap().next_expiry =
+            Some(now.checked_sub(Duration::from_millis(1)).unwrap());
+        ctx.handler.backend.write().unwrap().set_pending_rx(true);
+        assert_eq!(ctx.handler.next_timeout(), Some(Duration::ZERO));
+        ctx.handler.handle_timeout(&mut helper).unwrap();
+        assert_eq!(ctx.handler.backend.read().unwrap().expired_cnt, 1);
+        assert_eq!(ctx.guest_rxvq.used.idx.get(), 1);
+        assert!(ctx.handler.backend_parked);
+
+        // Expiry still runs while the backend is parked with no RX buffers left.
+        ctx.handler.backend.write().unwrap().next_expiry = Some(
+            Instant::now()
+                .checked_sub(Duration::from_millis(1))
+                .unwrap(),
+        );
+        assert_eq!(ctx.handler.next_timeout(), Some(Duration::ZERO));
+        ctx.handler.handle_timeout(&mut helper).unwrap();
+        assert_eq!(ctx.handler.backend.read().unwrap().expired_cnt, 2);
+        assert!(ctx.handler.backend_parked);
     }
 
     #[test]
