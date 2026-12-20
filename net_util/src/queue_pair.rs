@@ -37,7 +37,7 @@ use super::{Tap, register_listener, unregister_listener, vnet_hdr_len};
 /// [3]: https://elixir.bootlin.com/linux/v7.2/source/drivers/net/virtio_net.c#L3316
 const CHAIN_INLINE_DESCS: usize = 19;
 
-type Iovecs = SmallVec<[libc::iovec; CHAIN_INLINE_DESCS]>;
+type Iovecs = SmallVec<[libc::iovec; CHAIN_INLINE_DESCS + 1]>;
 
 fn mark_slices_dirty<B: BitmapSlice>(slices: &[VolatileSlice<'_, B>], mut remaining: usize) {
     for slice in slices {
@@ -285,6 +285,59 @@ impl TxVirtio {
     }
 }
 
+enum TapRead {
+    WouldBlock,
+    DropZero,
+    Oversized,
+    Frame(usize),
+}
+
+/// Reads one frame from `tap` into `iovecs`. Appends a 1 byte stack sentinel
+/// so truncation spills into the sentinel and returns `TapRead::Oversized`
+/// despite Linux TAP clamping `readv()`.
+fn read_tap(tap: &Tap, iovecs: &mut Iovecs, capacity: usize) -> Result<TapRead, NetQueuePairError> {
+    let mut overflow = [0u8; 1];
+    iovecs.push(libc::iovec {
+        iov_base: overflow.as_mut_ptr().cast(),
+        iov_len: overflow.len(),
+    });
+    // SAFETY: `iovecs` refer to checked guest memory ranges within the active
+    // borrow plus the stack local sentinel above.
+    let result = unsafe {
+        libc::readv(
+            tap.as_raw_fd() as libc::c_int,
+            iovecs.as_ptr(),
+            iovecs.len() as libc::c_int,
+        )
+    };
+    iovecs.pop();
+    if result < 0 {
+        let e = io::Error::last_os_error();
+        if e.kind() == io::ErrorKind::WouldBlock {
+            Ok(TapRead::WouldBlock)
+        } else if e.raw_os_error() == Some(libc::EINVAL) {
+            error!("net: rx: dropping undersized buffer: {e}");
+            Ok(TapRead::DropZero)
+        } else {
+            error!("net: rx: failed reading from tap: {e}");
+            Err(NetQueuePairError::ReadTap(e))
+        }
+    } else {
+        let n = result as usize;
+        if n < vnet_hdr_len() {
+            error!(
+                "net: rx: buffer too short for virtio_net_hdr ({n} < {})",
+                vnet_hdr_len()
+            );
+            Ok(TapRead::DropZero)
+        } else if n > capacity {
+            Ok(TapRead::Oversized)
+        } else {
+            Ok(TapRead::Frame(n))
+        }
+    }
+}
+
 fn parse_rx_chain<'a, M: GuestMemoryBackend>(
     desc_chain: &mut DescriptorChain<&'a M>,
     mem: &'a M,
@@ -397,60 +450,45 @@ impl RxVirtio {
             // Parse the descriptor chain into iovecs. On error, the offending
             // head descriptor is still added to the used ring with len 0
             // below, so the guest does not see a descriptor leak.
-            if let Err(e) = parse_rx_chain(
+            let chain_len = match parse_rx_chain(
                 &mut desc_chain,
                 mem,
                 access_platform,
                 &mut slices,
                 &mut iovecs,
             ) {
-                queue
-                    .add_used(desc_chain.memory(), desc_chain.head_index(), 0)
-                    .map_err(NetQueuePairError::QueueAddUsed)?;
-                let _ = queue.enable_notification(mem);
-                return Err(e);
-            }
+                Ok(chain_len) => chain_len,
+                Err(e) => {
+                    queue
+                        .add_used(desc_chain.memory(), desc_chain.head_index(), 0)
+                        .map_err(NetQueuePairError::QueueAddUsed)?;
+                    let _ = queue.enable_notification(mem);
+                    return Err(e);
+                }
+            };
 
-            let len = if iovecs.is_empty() {
-                0
-            } else {
-                // SAFETY: FFI call with correct arguments
-                let result = unsafe {
-                    libc::readv(
-                        tap.as_raw_fd() as libc::c_int,
-                        iovecs.as_ptr(),
-                        iovecs.len() as libc::c_int,
-                    )
-                };
-                if result < 0 {
-                    let e = io::Error::last_os_error();
-
-                    /* EAGAIN */
-                    if e.kind() == io::ErrorKind::WouldBlock {
-                        exhausted_descs = false;
-                        queue.go_to_previous_position();
-                        break;
-                    }
-
-                    if e.raw_os_error() == Some(libc::EINVAL) {
-                        error!("net: rx: dropping undersized buffer: {e}");
-                        0
-                    } else {
-                        queue.go_to_previous_position();
-                        error!("net: rx: failed reading from tap: {e}");
-                        return Err(NetQueuePairError::ReadTap(e));
-                    }
-                } else if (result as usize) < vnet_hdr_len() {
-                    error!(
-                        "net: rx: buffer too short for virtio_net_hdr ({result} < {})",
-                        vnet_hdr_len()
-                    );
-                    0
-                } else {
+            let len = match read_tap(tap, &mut iovecs, chain_len) {
+                Ok(TapRead::WouldBlock) => {
+                    exhausted_descs = false;
+                    queue.go_to_previous_position();
+                    break;
+                }
+                Ok(TapRead::DropZero) => 0,
+                Ok(TapRead::Oversized) => {
+                    mark_slices_dirty(&slices, chain_len);
+                    queue.go_to_previous_position();
+                    error!("net: rx: dropping truncated frame (exceeds {chain_len} byte buffer)");
+                    exhausted_descs = false;
+                    break;
+                }
+                Ok(TapRead::Frame(bytes_read)) => {
                     // readv() bypasses dirty bitmap. Update the touched pages manually
-                    mark_slices_dirty(&slices, result as usize);
-
-                    result as u32
+                    mark_slices_dirty(&slices, bytes_read);
+                    bytes_read as u32
+                }
+                Err(e) => {
+                    queue.go_to_previous_position();
+                    return Err(e);
                 }
             };
 
@@ -1031,6 +1069,42 @@ mod tests {
                 CheckedDescriptorError::InvalidAddress(GuestAddress(OOB_ADDR))
             ))
         );
+    }
+
+    #[test]
+    fn rx_drops_truncated_frame_without_consuming_buffer() {
+        const BUF: u64 = 0x10000;
+        const BUF_LEN: u32 = 32;
+
+        let mem = test_mem(TEST_MEM_SIZE);
+        let mut queue = setup_chain_queue(&mem, &[(BUF, BUF_LEN, VRING_DESC_F_WRITE as u16)]);
+        let (tap, peer) = test_tap();
+        let mut rx = RxVirtio::new();
+
+        // A 76 byte frame overflows the 32 byte buffer into the sentinel and
+        // must be dropped without consuming the buffer.
+        peer.send(&[0xab; 76]).unwrap();
+        let exhausted = rx
+            .process_desc_chain(&mem, &tap, &mut queue, &mut None, None)
+            .unwrap();
+
+        assert!(!exhausted);
+        assert_eq!(queue.next_avail(), 0);
+        assert_eq!(queue.next_used(), 0);
+        assert_eq!(rx.counter_frames.0, 0);
+        assert_eq!(rx.counter_bytes.0, 0);
+        let bitmap = mem.find_region(GuestAddress(0)).unwrap().bitmap();
+        assert!(bitmap.dirty_at(BUF as usize));
+
+        // An exact fit 32 byte frame then reuses the unconsumed buffer cleanly.
+        peer.send(&[0xcd; BUF_LEN as usize]).unwrap();
+        let exhausted = rx
+            .process_desc_chain(&mem, &tap, &mut queue, &mut None, None)
+            .unwrap();
+        assert!(exhausted);
+        assert_eq!(queue.next_avail(), 1);
+        assert_eq!(queue.next_used(), 1);
+        assert_eq!(rx.counter_frames.0, 1);
     }
 
     #[test]
