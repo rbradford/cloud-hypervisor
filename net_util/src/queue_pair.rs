@@ -54,6 +54,29 @@ fn mark_slices_dirty<B: BitmapSlice>(slices: &[VolatileSlice<'_, B>], mut remain
     }
 }
 
+fn write_slices<B: BitmapSlice>(
+    slices: &[VolatileSlice<'_, B>],
+    mut offset: usize,
+    mut data: &[u8],
+) -> Result<(), vm_memory::GuestMemoryError> {
+    for slice in slices {
+        let range_len = slice.len();
+        if offset >= range_len {
+            offset -= range_len;
+            continue;
+        }
+        let n = data.len().min(range_len - offset);
+        slice.subslice(offset, n)?.copy_from(&data[..n]);
+        data = &data[n..];
+        if data.is_empty() {
+            break;
+        }
+        offset = 0;
+    }
+
+    Ok(())
+}
+
 #[derive(Clone)]
 pub struct TxVirtio {
     pub counter_bytes: Wrapping<u64>,
@@ -388,32 +411,16 @@ impl RxVirtio {
                 }
             };
 
-            // num_buffers can straddle descriptors. A received frame uses
-            // one chain even when its header is split across several buffers.
-            let num_buffers = u16::from(len != 0).to_le_bytes();
-            let mut remaining = num_buffers.as_slice();
-            let mut offset = offset_of!(virtio_net_hdr_v1, num_buffers);
-            for slice in &slices {
-                let range_len = slice.len();
-                if offset >= range_len {
-                    offset -= range_len;
-                    continue;
-                }
-                let copied = remaining.len().min(range_len - offset);
-                match slice.subslice(offset, copied) {
-                    Ok(sub) => sub.copy_from(&remaining[..copied]),
-                    Err(e) => {
-                        queue
-                            .add_used(desc_chain.memory(), desc_chain.head_index(), 0)
-                            .map_err(NetQueuePairError::QueueAddUsed)?;
-                        return Err(NetQueuePairError::GuestMemory(e.into()));
-                    }
-                }
-                remaining = &remaining[copied..];
-                if remaining.is_empty() {
-                    break;
-                }
-                offset = 0;
+            // num_buffers can straddle descriptors when the header is split.
+            if let Err(e) = write_slices(
+                &slices,
+                offset_of!(virtio_net_hdr_v1, num_buffers),
+                &u16::from(len != 0).to_le_bytes(),
+            ) {
+                queue
+                    .add_used(desc_chain.memory(), desc_chain.head_index(), 0)
+                    .map_err(NetQueuePairError::QueueAddUsed)?;
+                return Err(NetQueuePairError::GuestMemory(e));
             }
 
             if len != 0 {
