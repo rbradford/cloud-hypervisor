@@ -14,8 +14,9 @@ use rate_limiter::{RateLimiter, TokenType};
 use smallvec::SmallVec;
 use thiserror::Error;
 use virtio_bindings::virtio_net::{
-    VIRTIO_NET_F_CSUM, VIRTIO_NET_F_HOST_ECN, VIRTIO_NET_F_HOST_TSO4, VIRTIO_NET_F_HOST_TSO6,
-    VIRTIO_NET_F_HOST_UFO, VIRTIO_NET_F_HOST_USO, VIRTIO_NET_HDR_F_NEEDS_CSUM,
+    VIRTIO_NET_F_CSUM, VIRTIO_NET_F_GUEST_TSO4, VIRTIO_NET_F_GUEST_TSO6, VIRTIO_NET_F_GUEST_UFO,
+    VIRTIO_NET_F_HOST_ECN, VIRTIO_NET_F_HOST_TSO4, VIRTIO_NET_F_HOST_TSO6, VIRTIO_NET_F_HOST_UFO,
+    VIRTIO_NET_F_HOST_USO, VIRTIO_NET_F_MRG_RXBUF, VIRTIO_NET_HDR_F_NEEDS_CSUM,
     VIRTIO_NET_HDR_GSO_ECN, VIRTIO_NET_HDR_GSO_NONE, VIRTIO_NET_HDR_GSO_TCPV4,
     VIRTIO_NET_HDR_GSO_TCPV6, VIRTIO_NET_HDR_GSO_UDP, VIRTIO_NET_HDR_GSO_UDP_L4, virtio_net_hdr_v1,
 };
@@ -28,14 +29,23 @@ use vm_virtio::{AccessPlatform, AccessType, clone_queue};
 use super::{Tap, register_listener, unregister_listener, vnet_hdr_len};
 
 /// Linux sets MAX_SKB_FRAGS + 2 descriptors per RX chain when guest offloads
-/// are on and mergeable RX buffers are off, as with this device [0, 1, 2], and
-/// at most MAX_SKB_FRAGS + 2 per TX chain [3].
+/// are on and mergeable RX buffers are off [0, 1, 2], and at most
+/// MAX_SKB_FRAGS + 2 per TX chain [3]. With mergeable RX buffers, 17 x 4 KiB
+/// buffers cover a maximum GSO frame and also fit inline.
 ///
 /// [0]: https://elixir.bootlin.com/linux/v7.2/source/include/linux/skbuff.h#L354
 /// [1]: https://elixir.bootlin.com/linux/v7.2/source/drivers/net/virtio_net.c#L6695
 /// [2]: https://elixir.bootlin.com/linux/v7.2/source/drivers/net/virtio_net.c#L2647
 /// [3]: https://elixir.bootlin.com/linux/v7.2/source/drivers/net/virtio_net.c#L3316
 const CHAIN_INLINE_DESCS: usize = 19;
+
+/// Maximum buffer capacity collated per readv() when VIRTIO_NET_F_MRG_RXBUF
+/// is negotiated with guest GSO, matching QEMU's NET_BUFSIZE.
+const MAX_RX_PACKET_LEN: usize = 65536 + 4096;
+
+/// Ethernet header (14 bytes) plus up to two VLAN tags (8 bytes).
+const ETH_AND_VLAN_HDR_LEN: usize = 14 + 8;
+const DEFAULT_MTU: usize = 1500;
 
 /// Maximum guest iovecs collated per readv(), reserving one slot below
 /// UIO_MAXIOV for the trailing truncation sentinel.
@@ -519,9 +529,7 @@ impl<'a, M: GuestMemoryBackend> RxBuffers<'a, M> {
 pub struct RxVirtio {
     pub counter_bytes: Wrapping<u64>,
     pub counter_frames: Wrapping<u64>,
-    #[allow(dead_code)]
     acked_features: u64,
-    #[allow(dead_code)]
     mtu: Option<u16>,
 }
 
@@ -539,6 +547,22 @@ impl RxVirtio {
         self.acked_features = acked_features;
     }
 
+    fn max_rx_packet_len(&self) -> Option<usize> {
+        const GUEST_GSO_FEATURES: u64 = (1 << VIRTIO_NET_F_GUEST_TSO4)
+            | (1 << VIRTIO_NET_F_GUEST_TSO6)
+            | (1 << VIRTIO_NET_F_GUEST_UFO);
+
+        if self.acked_features & (1 << VIRTIO_NET_F_MRG_RXBUF) == 0 {
+            return None;
+        }
+        if self.acked_features & GUEST_GSO_FEATURES != 0 {
+            Some(MAX_RX_PACKET_LEN)
+        } else {
+            let mtu = self.mtu.map_or(DEFAULT_MTU, usize::from);
+            Some((vnet_hdr_len() + ETH_AND_VLAN_HDR_LEN + mtu).min(MAX_RX_PACKET_LEN))
+        }
+    }
+
     pub fn process_desc_chain<M: GuestMemoryBackend>(
         &mut self,
         mem: &M,
@@ -549,6 +573,7 @@ impl RxVirtio {
     ) -> Result<bool, NetQueuePairError> {
         let mut exhausted_descs = true;
         let mut rate_limit_reached = false;
+        let max_packet_len = self.max_rx_packet_len();
         let batch_budget = usize::from(queue.size() / 2).max(1);
         let mut used_in_call = 0usize;
         let mut buffers = RxBuffers::new(queue);
@@ -571,7 +596,7 @@ impl RxVirtio {
             // Collate available descriptor chains into `buffers` before reading
             // from TAP. On first chain error, publish that head descriptor with
             // len 0 so the guest does not see a descriptor leak.
-            match buffers.collate(mem, access_platform, None) {
+            match buffers.collate(mem, access_platform, max_packet_len) {
                 Ok(true) => {}
                 Ok(false) => {
                     if queue
@@ -596,8 +621,7 @@ impl RxVirtio {
                 }
             }
 
-            let head_index = buffers.chains[0].head_index;
-            let len = match read_tap(tap, &mut buffers.iovecs, buffers.total_len)? {
+            let bytes_read = match read_tap(tap, &mut buffers.iovecs, buffers.total_len)? {
                 TapRead::WouldBlock => {
                     exhausted_descs = false;
                     break;
@@ -615,29 +639,48 @@ impl RxVirtio {
                 TapRead::Frame(bytes_read) => {
                     // readv() bypasses dirty bitmap. Update the touched pages manually
                     mark_slices_dirty(&buffers.slices, bytes_read);
-                    bytes_read as u32
+                    bytes_read
                 }
+            };
+
+            let mut used_entries: SmallVec<[(u16, u32); CHAIN_INLINE_DESCS]> = SmallVec::new();
+            let num_buffers = if bytes_read == 0 {
+                used_entries.push((buffers.chains[0].head_index, 0));
+                0u16
+            } else {
+                let mut remaining = bytes_read;
+                for chain in &buffers.chains {
+                    if remaining == 0 {
+                        break;
+                    }
+                    let n = remaining.min(chain.len);
+                    used_entries.push((chain.head_index, n as u32));
+                    remaining -= n;
+                }
+                debug_assert_eq!(remaining, 0);
+                used_entries.len() as u16
             };
 
             // num_buffers can straddle descriptors when the header is split.
             if let Err(e) = write_slices(
                 &buffers.slices,
                 offset_of!(virtio_net_hdr_v1, num_buffers),
-                &u16::from(len != 0).to_le_bytes(),
+                &num_buffers.to_le_bytes(),
             ) {
                 queue.set_next_avail(queue.next_avail().wrapping_add(1));
                 queue
-                    .add_used_batch(mem, &[(head_index, 0)])
+                    .add_used_batch(mem, &[(buffers.chains[0].head_index, 0)])
                     .map_err(NetQueuePairError::QueueAddUsed)?;
                 let _ = queue.enable_notification(mem);
                 return Err(NetQueuePairError::GuestMemory(e));
             }
 
-            buffers.consume(1);
-            queue.set_next_avail(queue.next_avail().wrapping_add(1));
+            let used_chains = used_entries.len();
+            buffers.consume(used_chains);
+            queue.set_next_avail(queue.next_avail().wrapping_add(used_chains as u16));
 
-            if len != 0 {
-                self.counter_bytes += Wrapping(u64::from(len) - vnet_hdr_len() as u64);
+            if bytes_read != 0 {
+                self.counter_bytes += Wrapping((bytes_read - vnet_hdr_len()) as u64);
                 self.counter_frames += Wrapping(1);
             }
 
@@ -647,14 +690,14 @@ impl RxVirtio {
             // processing oncoming `avail_desc` if any.
             if let Some(rate_limiter) = rate_limiter {
                 rate_limit_reached = !rate_limiter.consume(1, TokenType::Ops)
-                    || !rate_limiter.consume(len as u64, TokenType::Bytes);
+                    || !rate_limiter.consume(bytes_read as u64, TokenType::Bytes);
             }
 
             queue
-                .add_used_batch(mem, &[(head_index, len)])
+                .add_used_batch(mem, &used_entries)
                 .map_err(NetQueuePairError::QueueAddUsed)?;
 
-            used_in_call += 1;
+            used_in_call += used_chains;
         }
 
         Ok(exhausted_descs)
@@ -1302,5 +1345,244 @@ mod tests {
         let res = rx.process_desc_chain(&mem, &tap, &mut queue, &mut None, None);
         assert_matches!(res, Err(NetQueuePairError::DescriptorChainTooLong));
         assert_eq!(queue.next_used(), 1);
+    }
+
+    #[test]
+    fn rx_merges_packet_across_chains_and_keeps_unused() {
+        const MRG_RXBUF: u64 = 1 << VIRTIO_NET_F_MRG_RXBUF;
+        let page_size = get_page_size();
+        let bufs = [
+            16 * page_size,
+            17 * page_size,
+            18 * page_size,
+            19 * page_size,
+        ];
+        let mem = test_mem(64 * page_size as usize);
+        let vq = MockSplitQueue::new(&mem, 16);
+        let write = VRING_DESC_F_WRITE as u16;
+        let raw: Vec<_> = bufs
+            .iter()
+            .map(|&addr| RawDescriptor::from(Descriptor::new(addr, 32, write, 0)))
+            .collect();
+        vq.add_desc_chains(&raw, 0).unwrap();
+        let mut queue: Queue = vq.create_queue().unwrap();
+
+        let (tap, peer) = test_tap();
+        let mut pkt1: Vec<u8> = (0u8..76).collect();
+        let mut pkt2: Vec<u8> = (100u8..120).collect();
+        peer.send(&pkt1).unwrap();
+        peer.send(&pkt2).unwrap();
+
+        let mut rx = RxVirtio::new(MRG_RXBUF, None);
+        let exhausted = rx
+            .process_desc_chain(&mem, &tap, &mut queue, &mut None, None)
+            .unwrap();
+        assert!(exhausted);
+        assert_eq!(u16::from_le(vq.used().idx().load()), 4);
+        for (i, expected) in [(0, (0, 32)), (1, (1, 32)), (2, (2, 12)), (3, (3, 20))] {
+            let used = vq.used().ring().ref_at(i).unwrap().load();
+            assert_eq!((used.id(), used.len()), expected);
+        }
+
+        pkt1[10..12].copy_from_slice(&3u16.to_le_bytes());
+        let mut got1 = vec![0u8; 76];
+        mem.read_slice(&mut got1[0..32], GuestAddress(bufs[0]))
+            .unwrap();
+        mem.read_slice(&mut got1[32..64], GuestAddress(bufs[1]))
+            .unwrap();
+        mem.read_slice(&mut got1[64..76], GuestAddress(bufs[2]))
+            .unwrap();
+        assert_eq!(got1, pkt1);
+
+        pkt2[10..12].copy_from_slice(&1u16.to_le_bytes());
+        let mut got2 = vec![0u8; 20];
+        mem.read_slice(&mut got2, GuestAddress(bufs[3])).unwrap();
+        assert_eq!(got2, pkt2);
+
+        let bitmap = mem.find_region(GuestAddress(0)).unwrap().bitmap();
+        for addr in bufs {
+            assert!(bitmap.dirty_at(addr as usize));
+        }
+        assert_eq!(rx.counter_frames.0, 2);
+        assert_eq!(
+            rx.counter_bytes.0,
+            ((pkt1.len() - vnet_hdr_len()) + (pkt2.len() - vnet_hdr_len())) as u64
+        );
+    }
+
+    #[test]
+    fn rx_mergeable_defers_invalid_later_chain_and_splits_header() {
+        const MRG_RXBUF: u64 = 1 << VIRTIO_NET_F_MRG_RXBUF;
+        const OOB_ADDR: u64 = TEST_MEM_SIZE as u64;
+
+        let mem = test_mem(TEST_MEM_SIZE);
+        let vq = MockSplitQueue::new(&mem, 16);
+        let write = VRING_DESC_F_WRITE as u16;
+        let next = VRING_DESC_F_NEXT as u16;
+        // Chain 0 splits the 12 byte header across descriptors 0 (11 B) and 1 (21 B).
+        // Chain 1 is descriptor 2 (32 B). Chain 2 is descriptor 3 (out of range).
+        vq.add_desc_chains(
+            &[
+                RawDescriptor::from(Descriptor::new(0x10000, 11, write | next, 1)),
+                RawDescriptor::from(Descriptor::new(0x20000, 21, write, 0)),
+                RawDescriptor::from(Descriptor::new(0x30000, 32, write, 0)),
+                RawDescriptor::from(Descriptor::new(OOB_ADDR, 32, write, 0)),
+            ],
+            0,
+        )
+        .unwrap();
+        let mut queue: Queue = vq.create_queue().unwrap();
+        let (tap, peer) = test_tap();
+        let mut pkt: Vec<u8> = (0u8..50).collect();
+        peer.send(&pkt).unwrap();
+
+        let mut rx = RxVirtio::new(MRG_RXBUF, None);
+        let res = rx.process_desc_chain(&mem, &tap, &mut queue, &mut None, None);
+        assert_matches!(
+            res,
+            Err(NetQueuePairError::InvalidDescriptor(
+                CheckedDescriptorError::InvalidAddress(GuestAddress(OOB_ADDR))
+            ))
+        );
+
+        assert_eq!(u16::from_le(vq.used().idx().load()), 3);
+        for (i, expected) in [(0, (0, 32)), (1, (2, 18)), (2, (3, 0))] {
+            let used = vq.used().ring().ref_at(i).unwrap().load();
+            assert_eq!((used.id(), used.len()), expected);
+        }
+
+        pkt[10..12].copy_from_slice(&2u16.to_le_bytes());
+        let mut got = vec![0u8; 50];
+        mem.read_slice(&mut got[0..11], GuestAddress(0x10000))
+            .unwrap();
+        mem.read_slice(&mut got[11..32], GuestAddress(0x20000))
+            .unwrap();
+        mem.read_slice(&mut got[32..50], GuestAddress(0x30000))
+            .unwrap();
+        assert_eq!(got, pkt);
+    }
+
+    #[test]
+    fn rx_without_mrg_rxbuf_uses_only_one_chain() {
+        let mem = test_mem(TEST_MEM_SIZE);
+        let vq = MockSplitQueue::new(&mem, 16);
+        let write = VRING_DESC_F_WRITE as u16;
+        vq.add_desc_chains(
+            &[
+                RawDescriptor::from(Descriptor::new(0x10000, 32, write, 0)),
+                RawDescriptor::from(Descriptor::new(0x20000, 32, write, 0)),
+            ],
+            0,
+        )
+        .unwrap();
+        let mut queue: Queue = vq.create_queue().unwrap();
+        let (tap, peer) = test_tap();
+        let mut rx = RxVirtio::new(0, None);
+
+        // Two 32 byte chains can hold 64 bytes, but without MRG_RXBUF only the
+        // first chain is offered so a 40 byte frame overflows and is dropped.
+        peer.send(&[0xab; 40]).unwrap();
+        let exhausted = rx
+            .process_desc_chain(&mem, &tap, &mut queue, &mut None, None)
+            .unwrap();
+        assert!(!exhausted);
+        assert_eq!(queue.next_avail(), 0);
+        assert_eq!(queue.next_used(), 0);
+    }
+
+    #[test]
+    fn rx_process_rx_signals_event_idx_inside_merged_batch() {
+        const MRG_RXBUF: u64 = 1 << VIRTIO_NET_F_MRG_RXBUF;
+        let mem = test_mem(TEST_MEM_SIZE);
+        let guest_vq = vm_virtio::queue::testing::VirtQueue::new(GuestAddress(0), &mem, 16);
+        let write = VRING_DESC_F_WRITE as u16;
+        for i in 0..6u16 {
+            guest_vq.dtable[usize::from(i)].set(0x10000 + u64::from(i) * 0x1000, 32, write, 0);
+            guest_vq.avail.ring[usize::from(i)].set(u16::to_le(i));
+        }
+        guest_vq.avail.idx.set(u16::to_le(6));
+        let mut queue = guest_vq.create_queue();
+        queue.set_event_idx(true);
+
+        let (tap, peer) = test_tap();
+        let mut qp = NetQueuePair {
+            tap_for_write_epoll: tap.clone(),
+            tap,
+            rx: RxVirtio::new(MRG_RXBUF, None),
+            tx: TxVirtio::new(0),
+            epoll_fd: None,
+            rx_tap_listening: false,
+            tx_tap_listening: false,
+            counters: NetCounters::default(),
+            tap_rx_event_id: 0,
+            tap_tx_event_id: 0,
+            rx_desc_avail: true,
+            rx_rate_limiter: None,
+            tx_rate_limiter: None,
+            access_platform: None,
+        };
+
+        // 76 bytes uses 3 buffers (used_idx 0 -> 3), so used_event=1 falls
+        // inside the batch and must trigger a notification.
+        guest_vq.avail.event.set(u16::to_le(1));
+        peer.send(&[0xab; 76]).unwrap();
+        assert!(qp.process_rx(&mem, &mut queue).unwrap());
+        assert_eq!(queue.next_used(), 3);
+
+        // Next 3 buffer batch (used_idx 3 -> 6) stops before used_event=6.
+        guest_vq.avail.event.set(u16::to_le(6));
+        peer.send(&[0xcd; 76]).unwrap();
+        assert!(!qp.process_rx(&mem, &mut queue).unwrap());
+        assert_eq!(queue.next_used(), 6);
+    }
+
+    #[test]
+    fn rx_mergeable_bounds_length_by_gso_and_mtu() {
+        const MRG_RXBUF: u64 = 1 << VIRTIO_NET_F_MRG_RXBUF;
+        const GUEST_TSO4: u64 = 1 << VIRTIO_NET_F_GUEST_TSO4;
+
+        assert_eq!(RxVirtio::new(0, Some(1500)).max_rx_packet_len(), None);
+        assert_eq!(
+            RxVirtio::new(MRG_RXBUF, None).max_rx_packet_len(),
+            Some(vnet_hdr_len() + ETH_AND_VLAN_HDR_LEN + DEFAULT_MTU)
+        );
+        assert_eq!(
+            RxVirtio::new(MRG_RXBUF, Some(9000)).max_rx_packet_len(),
+            Some(vnet_hdr_len() + ETH_AND_VLAN_HDR_LEN + 9000)
+        );
+        assert_eq!(
+            RxVirtio::new(MRG_RXBUF | GUEST_TSO4, Some(1500)).max_rx_packet_len(),
+            Some(MAX_RX_PACKET_LEN)
+        );
+    }
+
+    #[test]
+    fn rx_mergeable_handles_chains_reaching_max_iovecs() {
+        const MRG_RXBUF: u64 = 1 << VIRTIO_NET_F_MRG_RXBUF;
+        const GUEST_TSO4: u64 = 1 << VIRTIO_NET_F_GUEST_TSO4;
+
+        let mem = test_mem(TEST_MEM_SIZE);
+        let guest_vq = vm_virtio::queue::testing::VirtQueue::new(GuestAddress(0), &mem, 2048);
+        let write = VRING_DESC_F_WRITE as u16;
+        let chain_count = (MAX_RX_IOVECS + 1) as u16;
+        for i in 0..chain_count {
+            guest_vq.dtable[usize::from(i)].set(0x40000 + u64::from(i) * 68, 68, write, 0);
+            guest_vq.avail.ring[usize::from(i)].set(u16::to_le(i));
+        }
+        guest_vq.avail.idx.set(u16::to_le(chain_count));
+        let mut queue = guest_vq.create_queue();
+        let (tap, peer) = test_tap();
+        let mut rx = RxVirtio::new(MRG_RXBUF | GUEST_TSO4, Some(1500));
+
+        // 1024 valid 68 byte chains exceed MAX_RX_IOVECS before reaching
+        // MAX_RX_PACKET_LEN. Collation must cap at MAX_RX_IOVECS and still
+        // receive frames instead of failing with DescriptorChainTooLong.
+        peer.send(&[0x5a; 64]).unwrap();
+        let exhausted = rx
+            .process_desc_chain(&mem, &tap, &mut queue, &mut None, None)
+            .unwrap();
+        assert!(!exhausted);
+        assert_eq!(queue.next_used(), 1);
+        assert_eq!(rx.counter_frames.0, 1);
     }
 }
