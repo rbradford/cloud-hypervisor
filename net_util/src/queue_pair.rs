@@ -19,7 +19,7 @@ use virtio_bindings::virtio_net::{
     VIRTIO_NET_HDR_GSO_ECN, VIRTIO_NET_HDR_GSO_NONE, VIRTIO_NET_HDR_GSO_TCPV4,
     VIRTIO_NET_HDR_GSO_TCPV6, VIRTIO_NET_HDR_GSO_UDP, VIRTIO_NET_HDR_GSO_UDP_L4, virtio_net_hdr_v1,
 };
-use virtio_queue::{Queue, QueueOwnedT, QueueT};
+use virtio_queue::{DescriptorChain, Queue, QueueOwnedT, QueueT};
 use vm_memory::bitmap::{BitmapSlice, MS};
 use vm_memory::{GuestMemoryBackend, VolatileSlice};
 use vm_virtio::checked_descriptor::{CheckedDescriptorError, DescriptorChainExt};
@@ -285,6 +285,52 @@ impl TxVirtio {
     }
 }
 
+fn parse_rx_chain<'a, M: GuestMemoryBackend>(
+    desc_chain: &mut DescriptorChain<&'a M>,
+    mem: &'a M,
+    access_platform: Option<&dyn AccessPlatform>,
+    slices: &mut SmallVec<[VolatileSlice<'a, MS<'a, M>>; CHAIN_INLINE_DESCS]>,
+    iovecs: &mut Iovecs,
+) -> Result<usize, NetQueuePairError> {
+    let slice_start = slices.len();
+    let mut chain_len = 0usize;
+    for desc in desc_chain.checked_iter(access_platform, AccessType::Write) {
+        let desc = match desc {
+            Ok(desc) => desc,
+            Err(e) => {
+                slices.truncate(slice_start);
+                iovecs.truncate(slice_start);
+                return Err(NetQueuePairError::InvalidDescriptor(e));
+            }
+        };
+        let len = desc.len() as usize;
+        let slice = match mem.get_slice(desc.addr(), len) {
+            Ok(slice) => slice,
+            Err(e) => {
+                slices.truncate(slice_start);
+                iovecs.truncate(slice_start);
+                return Err(NetQueuePairError::GuestMemory(e));
+            }
+        };
+        assert!(slice.len() >= len);
+        iovecs.push(libc::iovec {
+            iov_base: slice.ptr_guard_mut().as_ptr().cast(),
+            iov_len: len,
+        });
+        slices.push(slice);
+        chain_len = chain_len.saturating_add(len);
+    }
+    if slices.len() == slice_start {
+        return Err(NetQueuePairError::DescriptorChainTooShort);
+    }
+    if chain_len < vnet_hdr_len() {
+        slices.truncate(slice_start);
+        iovecs.truncate(slice_start);
+        return Err(NetQueuePairError::DescriptorInvalidHeader);
+    }
+    Ok(chain_len)
+}
+
 #[derive(Clone)]
 pub struct RxVirtio {
     pub counter_bytes: Wrapping<u64>,
@@ -346,48 +392,24 @@ impl RxVirtio {
             // Slices for dirty tracking and header updates after readv()
             let mut slices: SmallVec<[VolatileSlice<'_, MS<'_, M>>; CHAIN_INLINE_DESCS]> =
                 SmallVec::new();
+            let mut iovecs = Iovecs::new();
 
             // Parse the descriptor chain into iovecs. On error, the offending
             // head descriptor is still added to the used ring with len 0
             // below, so the guest does not see a descriptor leak.
-            let parse_result: Result<Iovecs, NetQueuePairError> = (|| {
-                let mut iovecs = Iovecs::new();
-                let mut chain_len = 0usize;
-                for desc in desc_chain.checked_iter(access_platform, AccessType::Write) {
-                    let desc = desc.map_err(NetQueuePairError::InvalidDescriptor)?;
-                    let len = desc.len() as usize;
-                    let slice = mem
-                        .get_slice(desc.addr(), len)
-                        .map_err(NetQueuePairError::GuestMemory)?;
-                    assert!(slice.len() >= len);
-                    iovecs.push(libc::iovec {
-                        iov_base: slice.ptr_guard_mut().as_ptr().cast(),
-                        iov_len: len,
-                    });
-                    slices.push(slice);
-                    chain_len = chain_len.saturating_add(len);
-                }
-                if slices.is_empty() {
-                    return Err(NetQueuePairError::DescriptorChainTooShort);
-                }
-
-                if chain_len < vnet_hdr_len() {
-                    return Err(NetQueuePairError::DescriptorInvalidHeader);
-                }
-
-                Ok(iovecs)
-            })();
-
-            let iovecs = match parse_result {
-                Ok(parsed) => parsed,
-                Err(e) => {
-                    queue
-                        .add_used(desc_chain.memory(), desc_chain.head_index(), 0)
-                        .map_err(NetQueuePairError::QueueAddUsed)?;
-                    let _ = queue.enable_notification(mem);
-                    return Err(e);
-                }
-            };
+            if let Err(e) = parse_rx_chain(
+                &mut desc_chain,
+                mem,
+                access_platform,
+                &mut slices,
+                &mut iovecs,
+            ) {
+                queue
+                    .add_used(desc_chain.memory(), desc_chain.head_index(), 0)
+                    .map_err(NetQueuePairError::QueueAddUsed)?;
+                let _ = queue.enable_notification(mem);
+                return Err(e);
+            }
 
             let len = if iovecs.is_empty() {
                 0
