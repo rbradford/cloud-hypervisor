@@ -37,6 +37,10 @@ use super::{Tap, register_listener, unregister_listener, vnet_hdr_len};
 /// [3]: https://elixir.bootlin.com/linux/v7.2/source/drivers/net/virtio_net.c#L3316
 const CHAIN_INLINE_DESCS: usize = 19;
 
+/// Maximum guest iovecs collated per readv(), reserving one slot below
+/// UIO_MAXIOV for the trailing truncation sentinel.
+const MAX_RX_IOVECS: usize = libc::UIO_MAXIOV as usize - 1;
+
 type Iovecs = SmallVec<[libc::iovec; CHAIN_INLINE_DESCS + 1]>;
 
 fn mark_slices_dirty<B: BitmapSlice>(slices: &[VolatileSlice<'_, B>], mut remaining: usize) {
@@ -356,6 +360,11 @@ fn parse_rx_chain<'a, M: GuestMemoryBackend>(
                 return Err(NetQueuePairError::InvalidDescriptor(e));
             }
         };
+        if iovecs.len() >= MAX_RX_IOVECS {
+            slices.truncate(slice_start);
+            iovecs.truncate(slice_start);
+            return Err(NetQueuePairError::DescriptorChainTooLong);
+        }
         let len = desc.len() as usize;
         let slice = match mem.get_slice(desc.addr(), len) {
             Ok(slice) => slice,
@@ -552,6 +561,8 @@ pub enum NetQueuePairError {
     QueueIteratorFailed(#[source] virtio_queue::Error),
     #[error("Descriptor chain is too short")]
     DescriptorChainTooShort,
+    #[error("Descriptor chain exceeds maximum iovec limit")]
+    DescriptorChainTooLong,
     #[error("Invalid descriptor")]
     InvalidDescriptor(#[source] CheckedDescriptorError),
     #[error("Failed to determine if queue needed notification")]
@@ -1138,5 +1149,28 @@ mod tests {
             .unwrap();
         assert!(exhausted);
         assert_eq!(queue.next_used(), 12);
+    }
+
+    #[test]
+    fn rx_rejects_single_chain_exceeding_max_iovecs() {
+        let mem = test_mem(TEST_MEM_SIZE);
+        let qsize = (MAX_RX_IOVECS + 1) as u16;
+        let guest_vq = vm_virtio::queue::testing::VirtQueue::new(GuestAddress(0), &mem, qsize);
+        let write = VRING_DESC_F_WRITE as u16;
+        let next = VRING_DESC_F_NEXT as u16;
+        for i in 0..qsize {
+            let flags = if i + 1 < qsize { write | next } else { write };
+            let next_idx = if i + 1 < qsize { i + 1 } else { 0 };
+            guest_vq.dtable[usize::from(i)].set(0x20000, 16, flags, next_idx);
+        }
+        guest_vq.avail.ring[0].set(u16::to_le(0));
+        guest_vq.avail.idx.set(u16::to_le(1));
+        let mut queue = guest_vq.create_queue();
+        let (tap, _peer) = test_tap();
+        let mut rx = RxVirtio::new();
+
+        let res = rx.process_desc_chain(&mem, &tap, &mut queue, &mut None, None);
+        assert_matches!(res, Err(NetQueuePairError::DescriptorChainTooLong));
+        assert_eq!(queue.next_used(), 1);
     }
 }
