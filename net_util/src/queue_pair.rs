@@ -20,7 +20,7 @@ use virtio_bindings::virtio_net::{
     VIRTIO_NET_HDR_GSO_TCPV6, VIRTIO_NET_HDR_GSO_UDP, VIRTIO_NET_HDR_GSO_UDP_L4, virtio_net_hdr_v1,
 };
 use virtio_queue::{Queue, QueueOwnedT, QueueT};
-use vm_memory::bitmap::{Bitmap, MS};
+use vm_memory::bitmap::{BitmapSlice, MS};
 use vm_memory::{GuestMemoryBackend, VolatileSlice};
 use vm_virtio::checked_descriptor::{CheckedDescriptorError, DescriptorChainExt};
 use vm_virtio::{AccessPlatform, AccessType};
@@ -38,6 +38,21 @@ use super::{Tap, register_listener, unregister_listener, vnet_hdr_len};
 const CHAIN_INLINE_DESCS: usize = 19;
 
 type Iovecs = SmallVec<[libc::iovec; CHAIN_INLINE_DESCS]>;
+
+fn mark_slices_dirty<B: BitmapSlice>(slices: &[VolatileSlice<'_, B>], mut remaining: usize) {
+    for slice in slices {
+        let len = slice.len();
+        if len == 0 {
+            continue;
+        }
+        if remaining == 0 {
+            break;
+        }
+        let n = remaining.min(len);
+        slice.bitmap().mark_dirty(0, n);
+        remaining -= n;
+    }
+}
 
 #[derive(Clone)]
 pub struct TxVirtio {
@@ -367,19 +382,7 @@ impl RxVirtio {
                     0
                 } else {
                     // readv() bypasses dirty bitmap. Update the touched pages manually
-                    let mut remaining = result as usize;
-                    for slice in &slices {
-                        let len = slice.len();
-                        if len == 0 {
-                            continue;
-                        }
-                        if remaining == 0 {
-                            break;
-                        }
-                        let n = remaining.min(len);
-                        slice.bitmap().mark_dirty(0, n);
-                        remaining -= n;
-                    }
+                    mark_slices_dirty(&slices, result as usize);
 
                     result as u32
                 }
@@ -608,7 +611,7 @@ mod tests {
     use virtio_queue::desc::split::Descriptor;
     use virtio_queue::mock::MockSplitQueue;
     use vm_allocator::page_size::get_page_size;
-    use vm_memory::bitmap::AtomicBitmap;
+    use vm_memory::bitmap::{AtomicBitmap, Bitmap};
     use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap, GuestMemoryRegion};
 
     use super::*;
