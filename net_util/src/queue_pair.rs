@@ -2,12 +2,12 @@
 //
 // SPDX-License-Identifier: Apache-2.0 AND BSD-3-Clause
 
-use std::io;
 use std::mem::offset_of;
 use std::num::Wrapping;
 use std::os::unix::io::{AsRawFd, RawFd};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::{io, ptr};
 
 use log::{debug, error, info};
 use rate_limiter::{RateLimiter, TokenType};
@@ -20,8 +20,8 @@ use virtio_bindings::virtio_net::{
     VIRTIO_NET_HDR_GSO_TCPV6, VIRTIO_NET_HDR_GSO_UDP, VIRTIO_NET_HDR_GSO_UDP_L4, virtio_net_hdr_v1,
 };
 use virtio_queue::{Queue, QueueOwnedT, QueueT};
-use vm_memory::bitmap::Bitmap;
-use vm_memory::{Bytes, GuestAddress, GuestMemoryBackend};
+use vm_memory::bitmap::{Bitmap, MS};
+use vm_memory::{GuestMemoryBackend, VolatileSlice};
 use vm_virtio::checked_descriptor::{CheckedDescriptorError, DescriptorChainExt};
 use vm_virtio::{AccessPlatform, AccessType};
 
@@ -38,29 +38,6 @@ use super::{Tap, register_listener, unregister_listener, vnet_hdr_len};
 const CHAIN_INLINE_DESCS: usize = 19;
 
 type Iovecs = SmallVec<[libc::iovec; CHAIN_INLINE_DESCS]>;
-
-/// Resolves guest ranges to host iovecs for readv()/writev(). The pointers
-/// stay valid as long as `mem` is mapped.
-fn guest_ranges_to_iovecs<M: GuestMemoryBackend>(
-    guest_ranges: &[(GuestAddress, usize)],
-    mem: &M,
-) -> Result<Iovecs, NetQueuePairError> {
-    guest_ranges
-        .iter()
-        .map(|(addr, len)| {
-            let buf = mem
-                .get_slice(*addr, *len)
-                .map_err(NetQueuePairError::GuestMemory)?;
-            assert!(buf.len() >= *len);
-            let buf = buf.ptr_guard_mut();
-
-            Ok(libc::iovec {
-                iov_base: buf.as_ptr().cast(),
-                iov_len: *len,
-            })
-        })
-        .collect()
-}
 
 #[derive(Clone)]
 pub struct TxVirtio {
@@ -142,29 +119,39 @@ impl TxVirtio {
             // head descriptor is still added to the used ring with len 0
             // below, so the guest does not see a descriptor leak.
             let parse_result: Result<Iovecs, NetQueuePairError> = (|| {
-                let mut guest_ranges: SmallVec<[(GuestAddress, usize); CHAIN_INLINE_DESCS]> =
-                    SmallVec::new();
+                let mut iovecs = Iovecs::new();
+                // Reserve slot 0 for the validated private copy of the header.
+                iovecs.push(libc::iovec {
+                    iov_base: ptr::null_mut(),
+                    iov_len: 0,
+                });
                 for desc in desc_chain.checked_iter(access_platform, AccessType::Read) {
                     let desc = desc.map_err(NetQueuePairError::InvalidDescriptor)?;
-                    guest_ranges.push((desc.addr(), desc.len() as usize));
-                }
-                // Copy the header out of the guest ranges because the guest
-                // can modify its buffers between validation and the TAP write.
-                for (addr, len) in guest_ranges.iter_mut() {
-                    if header_len == header.len() {
-                        break;
+                    let len = desc.len() as usize;
+                    let slice = mem
+                        .get_slice(desc.addr(), len)
+                        .map_err(NetQueuePairError::GuestMemory)?;
+                    assert!(slice.len() >= len);
+                    let mut offset = 0;
+                    // Copy the header out of the guest ranges because the guest
+                    // can modify its buffers between validation and the TAP write.
+                    if header_len < header.len() {
+                        let copied = slice.copy_to(&mut header[header_len..]);
+                        header_len += copied;
+                        offset = copied;
                     }
-                    let copied = desc_chain
-                        .memory()
-                        .get_slice(*addr, *len)
-                        .map_err(NetQueuePairError::GuestMemory)?
-                        .copy_to(&mut header[header_len..]);
-                    header_len += copied;
-                    addr.0 += copied as u64;
-                    *len -= copied;
+                    if offset < len {
+                        let remaining = slice
+                            .subslice(offset, len - offset)
+                            .map_err(vm_memory::GuestMemoryError::from)
+                            .map_err(NetQueuePairError::GuestMemory)?;
+                        iovecs.push(libc::iovec {
+                            iov_base: remaining.ptr_guard_mut().as_ptr().cast(),
+                            iov_len: len - offset,
+                        });
+                    }
                 }
-                guest_ranges.retain(|(_, len)| *len > 0);
-                guest_ranges_to_iovecs(&guest_ranges, desc_chain.memory())
+                Ok(iovecs)
             })();
 
             let mut iovecs = match parse_result {
@@ -180,13 +167,10 @@ impl TxVirtio {
             };
 
             if Self::tx_is_header_valid(&header, header_len, self.acked_features) {
-                iovecs.insert(
-                    0,
-                    libc::iovec {
-                        iov_base: header.as_mut_ptr().cast(),
-                        iov_len: header.len(),
-                    },
-                );
+                iovecs[0] = libc::iovec {
+                    iov_base: header.as_mut_ptr().cast(),
+                    iov_len: header.len(),
+                };
             } else {
                 // Do not send invalid guest packets to TAP.
                 debug!("Dropping TX packets due to invalid header");
@@ -301,27 +285,39 @@ impl RxVirtio {
                 break;
             }
 
-            // Ranges for translation into host iovecs and for dirty tracking after readv()
-            let mut guest_ranges: SmallVec<[(GuestAddress, usize); CHAIN_INLINE_DESCS]> =
+            // Slices for dirty tracking and header updates after readv()
+            let mut slices: SmallVec<[VolatileSlice<'_, MS<'_, M>>; CHAIN_INLINE_DESCS]> =
                 SmallVec::new();
 
             // Parse the descriptor chain into iovecs. On error, the offending
             // head descriptor is still added to the used ring with len 0
             // below, so the guest does not see a descriptor leak.
             let parse_result: Result<Iovecs, NetQueuePairError> = (|| {
+                let mut iovecs = Iovecs::new();
+                let mut chain_len = 0usize;
                 for desc in desc_chain.checked_iter(access_platform, AccessType::Write) {
                     let desc = desc.map_err(NetQueuePairError::InvalidDescriptor)?;
-                    guest_ranges.push((desc.addr(), desc.len() as usize));
+                    let len = desc.len() as usize;
+                    let slice = mem
+                        .get_slice(desc.addr(), len)
+                        .map_err(NetQueuePairError::GuestMemory)?;
+                    assert!(slice.len() >= len);
+                    iovecs.push(libc::iovec {
+                        iov_base: slice.ptr_guard_mut().as_ptr().cast(),
+                        iov_len: len,
+                    });
+                    slices.push(slice);
+                    chain_len = chain_len.saturating_add(len);
                 }
-                if guest_ranges.is_empty() {
+                if slices.is_empty() {
                     return Err(NetQueuePairError::DescriptorChainTooShort);
                 }
 
-                if guest_ranges.iter().map(|(_, len)| *len).sum::<usize>() < vnet_hdr_len() {
+                if chain_len < vnet_hdr_len() {
                     return Err(NetQueuePairError::DescriptorInvalidHeader);
                 }
 
-                guest_ranges_to_iovecs(&guest_ranges, desc_chain.memory())
+                Ok(iovecs)
             })();
 
             let iovecs = match parse_result {
@@ -372,17 +368,16 @@ impl RxVirtio {
                 } else {
                     // readv() bypasses dirty bitmap. Update the touched pages manually
                     let mut remaining = result as usize;
-                    for (addr, len) in &guest_ranges {
-                        if *len == 0 {
+                    for slice in &slices {
+                        let len = slice.len();
+                        if len == 0 {
                             continue;
                         }
                         if remaining == 0 {
                             break;
                         }
-                        let n = remaining.min(*len);
-                        if let Ok(buf) = desc_chain.memory().get_slice(*addr, n) {
-                            buf.bitmap().mark_dirty(0, n);
-                        }
+                        let n = remaining.min(len);
+                        slice.bitmap().mark_dirty(0, n);
                         remaining -= n;
                     }
 
@@ -395,20 +390,21 @@ impl RxVirtio {
             let num_buffers = u16::from(len != 0).to_le_bytes();
             let mut remaining = num_buffers.as_slice();
             let mut offset = offset_of!(virtio_net_hdr_v1, num_buffers);
-            for (addr, range_len) in &guest_ranges {
-                if offset >= *range_len {
-                    offset -= *range_len;
+            for slice in &slices {
+                let range_len = slice.len();
+                if offset >= range_len {
+                    offset -= range_len;
                     continue;
                 }
-                let copied = remaining.len().min(*range_len - offset);
-                if let Err(e) = desc_chain
-                    .memory()
-                    .write_slice(&remaining[..copied], GuestAddress(addr.0 + offset as u64))
-                {
-                    queue
-                        .add_used(desc_chain.memory(), desc_chain.head_index(), 0)
-                        .map_err(NetQueuePairError::QueueAddUsed)?;
-                    return Err(NetQueuePairError::GuestMemory(e));
+                let copied = remaining.len().min(range_len - offset);
+                match slice.subslice(offset, copied) {
+                    Ok(sub) => sub.copy_from(&remaining[..copied]),
+                    Err(e) => {
+                        queue
+                            .add_used(desc_chain.memory(), desc_chain.head_index(), 0)
+                            .map_err(NetQueuePairError::QueueAddUsed)?;
+                        return Err(NetQueuePairError::GuestMemory(e.into()));
+                    }
                 }
                 remaining = &remaining[copied..];
                 if remaining.is_empty() {
@@ -613,7 +609,7 @@ mod tests {
     use virtio_queue::mock::MockSplitQueue;
     use vm_allocator::page_size::get_page_size;
     use vm_memory::bitmap::AtomicBitmap;
-    use vm_memory::{GuestMemoryMmap, GuestMemoryRegion};
+    use vm_memory::{Bytes, GuestAddress, GuestMemoryMmap, GuestMemoryRegion};
 
     use super::*;
 
