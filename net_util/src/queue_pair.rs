@@ -449,6 +449,25 @@ impl<'a, M: GuestMemoryBackend> RxBuffers<'a, M> {
             return Ok(true);
         }
 
+        let queue_size = self.cursor.size();
+        if !self.chains.is_empty() {
+            let committed_next_avail = self
+                .cursor
+                .next_avail()
+                .wrapping_sub(self.chains.len() as u16);
+            let avail_idx = self
+                .cursor
+                .avail_idx(mem, Ordering::Acquire)
+                .map_err(|e| CollateRxError::Queue(NetQueuePairError::QueueIteratorFailed(e)))?;
+            if avail_idx.0.wrapping_sub(committed_next_avail) > queue_size {
+                return Err(CollateRxError::Queue(
+                    NetQueuePairError::QueueIteratorFailed(
+                        virtio_queue::Error::InvalidAvailRingIndex,
+                    ),
+                ));
+            }
+        }
+
         let mut iter = self
             .cursor
             .iter(mem)
@@ -479,6 +498,13 @@ impl<'a, M: GuestMemoryBackend> RxBuffers<'a, M> {
             let Some(mut desc_chain) = iter.next() else {
                 break;
             };
+            if self.chains.len() >= usize::from(queue_size) {
+                return Err(CollateRxError::Queue(
+                    NetQueuePairError::QueueIteratorFailed(
+                        virtio_queue::Error::InvalidAvailRingIndex,
+                    ),
+                ));
+            }
             let slice_start = self.slices.len();
             let Ok(len) = parse_rx_chain(
                 &mut desc_chain,
@@ -1584,5 +1610,33 @@ mod tests {
         assert!(!exhausted);
         assert_eq!(queue.next_used(), 1);
         assert_eq!(rx.counter_frames.0, 1);
+    }
+
+    #[test]
+    fn rx_buffers_reject_avail_idx_past_queue_size() {
+        let mem = test_mem(TEST_MEM_SIZE);
+        let guest_vq = vm_virtio::queue::testing::VirtQueue::new(GuestAddress(0), &mem, 4);
+        let write = VRING_DESC_F_WRITE as u16;
+        for i in 0..4u16 {
+            guest_vq.dtable[usize::from(i)].set(0x10000 + u64::from(i) * 0x1000, 32, write, 0);
+            guest_vq.avail.ring[usize::from(i)].set(u16::to_le(i));
+        }
+        guest_vq.avail.idx.set(u16::to_le(4));
+        let queue = guest_vq.create_queue();
+
+        let mut buffers = RxBuffers::new(&queue);
+        assert!(matches!(buffers.collate(&mem, None, Some(1024)), Ok(true)));
+        assert_eq!(buffers.chains.len(), 4);
+
+        // Consume one chain (committed next_avail = 1) and advance avail.idx to
+        // 6, which exceeds queue.size() (4) ahead of committed next_avail.
+        buffers.consume(1);
+        guest_vq.avail.idx.set(u16::to_le(6));
+        assert!(matches!(
+            buffers.collate(&mem, None, Some(1024)),
+            Err(CollateRxError::Queue(
+                NetQueuePairError::QueueIteratorFailed(virtio_queue::Error::InvalidAvailRingIndex)
+            ))
+        ));
     }
 }
