@@ -316,6 +316,10 @@ struct RxBuffers<'a, M: GuestMemoryBackend> {
     slices: SmallVec<[VolatileSlice<'a, MS<'a, M>>; CHAIN_INLINE_DESCS]>,
     iovecs: Iovecs,
     total_len: usize,
+    /// True when available buffers ran out below half the descriptor table, so
+    /// waiting for a guest refill cannot deadlock on full multi-descriptor
+    /// rings or on drivers that refill once more than half the queue is free.
+    can_wait_for_refill: bool,
 }
 
 enum CollateRxError {
@@ -435,6 +439,7 @@ impl<'a, M: GuestMemoryBackend> RxBuffers<'a, M> {
             slices: SmallVec::new(),
             iovecs: Iovecs::new(),
             total_len: 0,
+            can_wait_for_refill: false,
         }
     }
 
@@ -445,6 +450,7 @@ impl<'a, M: GuestMemoryBackend> RxBuffers<'a, M> {
         max_packet_len: Option<usize>,
     ) -> Result<bool, CollateRxError> {
         let target_len = max_packet_len.unwrap_or(1);
+        self.can_wait_for_refill = false;
         if self.total_len >= target_len {
             return Ok(true);
         }
@@ -496,6 +502,7 @@ impl<'a, M: GuestMemoryBackend> RxBuffers<'a, M> {
 
         while self.total_len < target_len && self.iovecs.len() < MAX_RX_IOVECS {
             let Some(mut desc_chain) = iter.next() else {
+                self.can_wait_for_refill = self.slices.len() < usize::from(queue_size) / 2;
                 break;
             };
             if self.chains.len() >= usize::from(queue_size) {
@@ -557,6 +564,7 @@ pub struct RxVirtio {
     pub counter_frames: Wrapping<u64>,
     acked_features: u64,
     mtu: Option<u16>,
+    pending_frame: Vec<u8>,
 }
 
 impl RxVirtio {
@@ -566,11 +574,32 @@ impl RxVirtio {
             counter_frames: Wrapping(0),
             acked_features,
             mtu,
+            pending_frame: Vec::new(),
         }
     }
 
     pub fn set_acked_features(&mut self, acked_features: u64) {
         self.acked_features = acked_features;
+        self.pending_frame.clear();
+    }
+
+    fn read_tap_into_pending(
+        &mut self,
+        tap: &Tap,
+        max_len: usize,
+    ) -> Result<TapRead, NetQueuePairError> {
+        self.pending_frame.resize(max_len, 0);
+        let mut iov = Iovecs::new();
+        iov.push(libc::iovec {
+            iov_base: self.pending_frame.as_mut_ptr().cast(),
+            iov_len: max_len,
+        });
+        let res = read_tap(tap, &mut iov, max_len);
+        match res {
+            Ok(TapRead::Frame(n)) => self.pending_frame.truncate(n),
+            _ => self.pending_frame.clear(),
+        }
+        res
     }
 
     fn max_rx_packet_len(&self) -> Option<usize> {
@@ -647,25 +676,75 @@ impl RxVirtio {
                 }
             }
 
-            let bytes_read = match read_tap(tap, &mut buffers.iovecs, buffers.total_len)? {
-                TapRead::WouldBlock => {
-                    exhausted_descs = false;
-                    break;
+            let bytes_read = if let Some(max_len) = max_packet_len
+                && (!self.pending_frame.is_empty()
+                    || (buffers.total_len < max_len && buffers.can_wait_for_refill))
+            {
+                if self.pending_frame.is_empty() {
+                    match self.read_tap_into_pending(tap, max_len)? {
+                        TapRead::WouldBlock => {
+                            exhausted_descs = false;
+                            break;
+                        }
+                        TapRead::Oversized => {
+                            error!(
+                                "net: rx: dropping truncated frame (exceeds {max_len} byte buffer)"
+                            );
+                            exhausted_descs = false;
+                            break;
+                        }
+                        TapRead::DropZero | TapRead::Frame(_) => {}
+                    }
                 }
-                TapRead::DropZero => 0,
-                TapRead::Oversized => {
-                    mark_slices_dirty(&buffers.slices, buffers.total_len);
+                if self.pending_frame.len() > buffers.total_len {
+                    if buffers.can_wait_for_refill {
+                        if queue
+                            .enable_notification_at(mem, buffers.cursor.next_avail())
+                            .map_err(NetQueuePairError::QueueEnableNotification)?
+                        {
+                            queue
+                                .disable_notification(mem)
+                                .map_err(NetQueuePairError::QueueDisableNotification)?;
+                            continue;
+                        }
+                        break;
+                    }
                     error!(
                         "net: rx: dropping truncated frame (exceeds {} byte buffer)",
                         buffers.total_len
                     );
+                    self.pending_frame.clear();
                     exhausted_descs = false;
                     break;
                 }
-                TapRead::Frame(bytes_read) => {
-                    // readv() bypasses dirty bitmap. Update the touched pages manually
-                    mark_slices_dirty(&buffers.slices, bytes_read);
-                    bytes_read
+                let len = self.pending_frame.len();
+                if len > 0 {
+                    write_slices(&buffers.slices, 0, &self.pending_frame)
+                        .map_err(NetQueuePairError::GuestMemory)?;
+                    self.pending_frame.clear();
+                }
+                len
+            } else {
+                match read_tap(tap, &mut buffers.iovecs, buffers.total_len)? {
+                    TapRead::WouldBlock => {
+                        exhausted_descs = false;
+                        break;
+                    }
+                    TapRead::DropZero => 0,
+                    TapRead::Oversized => {
+                        mark_slices_dirty(&buffers.slices, buffers.total_len);
+                        error!(
+                            "net: rx: dropping truncated frame (exceeds {} byte buffer)",
+                            buffers.total_len
+                        );
+                        exhausted_descs = false;
+                        break;
+                    }
+                    TapRead::Frame(bytes_read) => {
+                        // readv() bypasses dirty bitmap. Update the touched pages manually
+                        mark_slices_dirty(&buffers.slices, bytes_read);
+                        bytes_read
+                    }
                 }
             };
 
@@ -1638,5 +1717,259 @@ mod tests {
                 NetQueuePairError::QueueIteratorFailed(virtio_queue::Error::InvalidAvailRingIndex)
             ))
         ));
+    }
+
+    #[test]
+    fn rx_mergeable_holds_overflowing_frame_until_refill() {
+        const MRG_RXBUF: u64 = 1 << VIRTIO_NET_F_MRG_RXBUF;
+        let page_size = get_page_size();
+        let bufs = [16 * page_size, 17 * page_size, 18 * page_size];
+        let mem = test_mem(64 * page_size as usize);
+        let guest_vq = vm_virtio::queue::testing::VirtQueue::new(GuestAddress(0), &mem, 16);
+        let write = VRING_DESC_F_WRITE as u16;
+        for (i, &addr) in bufs[..2].iter().enumerate() {
+            guest_vq.dtable[i].set(addr, 32, write, 0);
+            guest_vq.avail.ring[i].set(u16::to_le(i as u16));
+        }
+        guest_vq.avail.idx.set(u16::to_le(2));
+        let mut queue = guest_vq.create_queue();
+        queue.set_event_idx(true);
+        let (tap, peer) = test_tap();
+        let mut rx = RxVirtio::new(MRG_RXBUF, None);
+
+        // 76 bytes overflows the 64 byte combined capacity across two chains, so
+        // RxVirtio holds it and arms avail_event at avail.idx (2) until refill.
+        let mut pkt: Vec<u8> = (0u8..76).collect();
+        peer.send(&pkt).unwrap();
+        let exhausted = rx
+            .process_desc_chain(&mem, &tap, &mut queue, &mut None, None)
+            .unwrap();
+        assert!(exhausted);
+        assert!(!rx.pending_frame.is_empty());
+        assert_eq!(queue.next_avail(), 0);
+        assert_eq!(queue.next_used(), 0);
+        assert_eq!(u16::from_le(guest_vq.used.event.get()), 2);
+
+        // Posting a third 32 byte buffer lets the held frame complete intact.
+        guest_vq.dtable[2].set(bufs[2], 32, write, 0);
+        guest_vq.avail.ring[2].set(u16::to_le(2));
+        guest_vq.avail.idx.set(u16::to_le(3));
+        let exhausted = rx
+            .process_desc_chain(&mem, &tap, &mut queue, &mut None, None)
+            .unwrap();
+        assert!(exhausted);
+        assert!(rx.pending_frame.is_empty());
+        assert_eq!(queue.next_avail(), 3);
+        assert_eq!(queue.next_used(), 3);
+
+        pkt[10..12].copy_from_slice(&3u16.to_le_bytes());
+        let mut got = vec![0u8; 76];
+        mem.read_slice(&mut got[0..32], GuestAddress(bufs[0]))
+            .unwrap();
+        mem.read_slice(&mut got[32..64], GuestAddress(bufs[1]))
+            .unwrap();
+        mem.read_slice(&mut got[64..76], GuestAddress(bufs[2]))
+            .unwrap();
+        assert_eq!(got, pkt);
+        let bitmap = mem.find_region(GuestAddress(0)).unwrap().bitmap();
+        for addr in bufs {
+            assert!(bitmap.dirty_at(addr as usize));
+        }
+    }
+
+    #[test]
+    fn rx_mergeable_drops_overflow_before_invalid_chain_without_spinning() {
+        const MRG_RXBUF: u64 = 1 << VIRTIO_NET_F_MRG_RXBUF;
+        const OOB_ADDR: u64 = TEST_MEM_SIZE as u64 + 0x1000;
+        let mem = test_mem(TEST_MEM_SIZE);
+        let guest_vq = vm_virtio::queue::testing::VirtQueue::new(GuestAddress(0), &mem, 16);
+        let write = VRING_DESC_F_WRITE as u16;
+        guest_vq.dtable[0].set(0x10000, 32, write, 0);
+        guest_vq.dtable[1].set(0x20000, 32, write, 0);
+        guest_vq.dtable[2].set(OOB_ADDR, 32, write, 0);
+        for i in 0..3u16 {
+            guest_vq.avail.ring[usize::from(i)].set(u16::to_le(i));
+        }
+        guest_vq.avail.idx.set(u16::to_le(3));
+        let mut queue = guest_vq.create_queue();
+        queue.set_event_idx(true);
+        let (tap, peer) = test_tap();
+        let mut rx = RxVirtio::new(MRG_RXBUF, None);
+
+        // Two 32 byte chains followed by an out of range chain cannot grow
+        // further, so an overflowing 76 byte frame must be dropped without
+        // spinning on enable_notification_at().
+        peer.send(&[0xab; 76]).unwrap();
+        let exhausted = rx
+            .process_desc_chain(&mem, &tap, &mut queue, &mut None, None)
+            .unwrap();
+        assert!(!exhausted);
+        assert!(rx.pending_frame.is_empty());
+        assert_eq!(queue.next_avail(), 0);
+        assert_eq!(queue.next_used(), 0);
+
+        // A 50 byte frame still completes across the two valid chains and then
+        // reports the invalid third chain in ring order.
+        peer.send(&[0xcd; 50]).unwrap();
+        let res = rx.process_desc_chain(&mem, &tap, &mut queue, &mut None, None);
+        assert_matches!(
+            res,
+            Err(NetQueuePairError::InvalidDescriptor(
+                CheckedDescriptorError::InvalidAddress(GuestAddress(OOB_ADDR))
+            ))
+        );
+        assert_eq!(queue.next_used(), 3);
+    }
+
+    #[test]
+    fn rx_mergeable_drops_overflow_when_ring_is_full() {
+        const MRG_RXBUF: u64 = 1 << VIRTIO_NET_F_MRG_RXBUF;
+        let mem = test_mem(TEST_MEM_SIZE);
+        let guest_vq = vm_virtio::queue::testing::VirtQueue::new(GuestAddress(0), &mem, 4);
+        let write = VRING_DESC_F_WRITE as u16;
+        for i in 0..4u16 {
+            guest_vq.dtable[usize::from(i)].set(0x10000 + u64::from(i) * 0x1000, 32, write, 0);
+            guest_vq.avail.ring[usize::from(i)].set(u16::to_le(i));
+        }
+        guest_vq.avail.idx.set(u16::to_le(4));
+        let mut queue = guest_vq.create_queue();
+        let (tap, peer) = test_tap();
+        let mut rx = RxVirtio::new(MRG_RXBUF, None);
+
+        // All 4 ring slots (128 bytes) are already posted, so a 200 byte frame
+        // can never fit without deadlocking and must be dropped.
+        peer.send(&[0xab; 200]).unwrap();
+        let exhausted = rx
+            .process_desc_chain(&mem, &tap, &mut queue, &mut None, None)
+            .unwrap();
+        assert!(!exhausted);
+        assert!(rx.pending_frame.is_empty());
+        assert_eq!(queue.next_used(), 0);
+
+        // A 100 byte frame then uses 4 chains cleanly.
+        peer.send(&[0xcd; 100]).unwrap();
+        let exhausted = rx
+            .process_desc_chain(&mem, &tap, &mut queue, &mut None, None)
+            .unwrap();
+        assert!(exhausted);
+        assert_eq!(queue.next_used(), 4);
+    }
+
+    #[test]
+    fn rx_mergeable_drops_overflow_when_multi_desc_chains_fill_ring() {
+        const MRG_RXBUF: u64 = 1 << VIRTIO_NET_F_MRG_RXBUF;
+        let mem = test_mem(TEST_MEM_SIZE);
+        let guest_vq = vm_virtio::queue::testing::VirtQueue::new(GuestAddress(0), &mem, 4);
+        let write = VRING_DESC_F_WRITE as u16;
+        let next = VRING_DESC_F_NEXT as u16;
+        // Two 2 descriptor chains occupy all 4 slots in the descriptor table.
+        guest_vq.dtable[0].set(0x10000, 32, write | next, 1);
+        guest_vq.dtable[1].set(0x11000, 32, write, 0);
+        guest_vq.dtable[2].set(0x12000, 32, write | next, 3);
+        guest_vq.dtable[3].set(0x13000, 32, write, 0);
+        guest_vq.avail.ring[0].set(u16::to_le(0));
+        guest_vq.avail.ring[1].set(u16::to_le(2));
+        guest_vq.avail.idx.set(u16::to_le(2));
+        let mut queue = guest_vq.create_queue();
+        let (tap, peer) = test_tap();
+        let mut rx = RxVirtio::new(MRG_RXBUF, None);
+
+        // Even though only 2 chains are posted, all 4 descriptors are in use so
+        // the guest cannot refill and the 200 byte frame must be dropped.
+        peer.send(&[0xab; 200]).unwrap();
+        let exhausted = rx
+            .process_desc_chain(&mem, &tap, &mut queue, &mut None, None)
+            .unwrap();
+        assert!(!exhausted);
+        assert!(rx.pending_frame.is_empty());
+        assert_eq!(queue.next_used(), 0);
+
+        // A 100 byte frame then uses both 2 descriptor chains cleanly.
+        peer.send(&[0xcd; 100]).unwrap();
+        let exhausted = rx
+            .process_desc_chain(&mem, &tap, &mut queue, &mut None, None)
+            .unwrap();
+        assert!(exhausted);
+        assert_eq!(queue.next_used(), 2);
+    }
+
+    #[test]
+    fn rx_mergeable_drops_overflow_at_half_full_queue() {
+        const MRG_RXBUF: u64 = 1 << VIRTIO_NET_F_MRG_RXBUF;
+        let mem = test_mem(TEST_MEM_SIZE);
+        let guest_vq = vm_virtio::queue::testing::VirtQueue::new(GuestAddress(0), &mem, 16);
+        let write = VRING_DESC_F_WRITE as u16;
+        for i in 0..2u16 {
+            guest_vq.dtable[usize::from(i)].set(0x10000 + u64::from(i) * 0x1000, 32, write, 0);
+            guest_vq.avail.ring[usize::from(i)].set(u16::to_le(i));
+        }
+        guest_vq.avail.idx.set(u16::to_le(2));
+        let mut queue = guest_vq.create_queue();
+        let (tap, peer) = test_tap();
+        let mut rx = RxVirtio::new(MRG_RXBUF, None);
+
+        // With 2 of 16 descriptors posted (< queue_size / 2), a 300 byte frame
+        // is held waiting for a guest refill.
+        peer.send(&[0xab; 300]).unwrap();
+        let exhausted = rx
+            .process_desc_chain(&mem, &tap, &mut queue, &mut None, None)
+            .unwrap();
+        assert!(exhausted);
+        assert_eq!(rx.pending_frame.len(), 300);
+
+        // Refilling to 8 of 16 descriptors (256 bytes, queue_size / 2) still
+        // does not fit the held frame and reaches the point where drivers may
+        // not refill further, so the held frame is dropped and TAP stays armed.
+        for i in 2..8u16 {
+            guest_vq.dtable[usize::from(i)].set(0x10000 + u64::from(i) * 0x1000, 32, write, 0);
+            guest_vq.avail.ring[usize::from(i)].set(u16::to_le(i));
+        }
+        guest_vq.avail.idx.set(u16::to_le(8));
+        let exhausted = rx
+            .process_desc_chain(&mem, &tap, &mut queue, &mut None, None)
+            .unwrap();
+        assert!(!exhausted);
+        assert!(rx.pending_frame.is_empty());
+        assert_eq!(queue.next_used(), 0);
+
+        // A 64 byte frame then completes cleanly on 2 of the 8 posted buffers.
+        peer.send(&[0xcd; 64]).unwrap();
+        let exhausted = rx
+            .process_desc_chain(&mem, &tap, &mut queue, &mut None, None)
+            .unwrap();
+        assert!(!exhausted);
+        assert_eq!(queue.next_used(), 2);
+        assert_eq!(rx.counter_frames.0, 1);
+    }
+
+    #[test]
+    fn rx_reset_clears_pending_frame() {
+        const MRG_RXBUF: u64 = 1 << VIRTIO_NET_F_MRG_RXBUF;
+        let mem = test_mem(TEST_MEM_SIZE);
+        let guest_vq = vm_virtio::queue::testing::VirtQueue::new(GuestAddress(0), &mem, 16);
+        let write = VRING_DESC_F_WRITE as u16;
+        guest_vq.dtable[0].set(0x10000, 32, write, 0);
+        guest_vq.avail.ring[0].set(u16::to_le(0));
+        guest_vq.avail.idx.set(u16::to_le(1));
+        let mut queue = guest_vq.create_queue();
+        let (tap, peer) = test_tap();
+        let mut rx = RxVirtio::new(MRG_RXBUF, None);
+
+        peer.send(&[0xab; 76]).unwrap();
+        assert!(
+            rx.process_desc_chain(&mem, &tap, &mut queue, &mut None, None)
+                .unwrap()
+        );
+        assert!(!rx.pending_frame.is_empty());
+
+        rx.set_acked_features(0);
+        assert!(rx.pending_frame.is_empty());
+
+        peer.send(&[0xcd; 24]).unwrap();
+        let exhausted = rx
+            .process_desc_chain(&mem, &tap, &mut queue, &mut None, None)
+            .unwrap();
+        assert!(exhausted);
+        assert_eq!(queue.next_used(), 1);
     }
 }
