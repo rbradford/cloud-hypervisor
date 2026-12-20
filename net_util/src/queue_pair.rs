@@ -23,7 +23,7 @@ use virtio_queue::{DescriptorChain, Queue, QueueOwnedT, QueueT};
 use vm_memory::bitmap::{BitmapSlice, MS};
 use vm_memory::{GuestMemoryBackend, VolatileSlice};
 use vm_virtio::checked_descriptor::{CheckedDescriptorError, DescriptorChainExt, QueueExt};
-use vm_virtio::{AccessPlatform, AccessType};
+use vm_virtio::{AccessPlatform, AccessType, clone_queue};
 
 use super::{Tap, register_listener, unregister_listener, vnet_hdr_len};
 
@@ -289,6 +289,30 @@ impl TxVirtio {
     }
 }
 
+struct RxChain {
+    head_index: u16,
+    len: usize,
+    slice_count: usize,
+}
+
+/// Collated RX descriptor chains staged ahead of `readv()`.
+///
+/// Advances a local `cursor` clone of the virtqueue while leaving the caller's
+/// `Queue::next_avail()` at the last committed chain, so unused chains stay
+/// ready for the next frame without rolling back.
+struct RxBuffers<'a, M: GuestMemoryBackend> {
+    cursor: Queue,
+    chains: SmallVec<[RxChain; CHAIN_INLINE_DESCS]>,
+    slices: SmallVec<[VolatileSlice<'a, MS<'a, M>>; CHAIN_INLINE_DESCS]>,
+    iovecs: Iovecs,
+    total_len: usize,
+}
+
+enum CollateRxError {
+    Queue(NetQueuePairError),
+    BadChain(u16, NetQueuePairError),
+}
+
 enum TapRead {
     WouldBlock,
     DropZero,
@@ -393,6 +417,104 @@ fn parse_rx_chain<'a, M: GuestMemoryBackend>(
     Ok(chain_len)
 }
 
+impl<'a, M: GuestMemoryBackend> RxBuffers<'a, M> {
+    fn new(queue: &Queue) -> Self {
+        RxBuffers {
+            cursor: clone_queue(queue),
+            chains: SmallVec::new(),
+            slices: SmallVec::new(),
+            iovecs: Iovecs::new(),
+            total_len: 0,
+        }
+    }
+
+    fn collate(
+        &mut self,
+        mem: &'a M,
+        access_platform: Option<&dyn AccessPlatform>,
+        max_packet_len: Option<usize>,
+    ) -> Result<bool, CollateRxError> {
+        let target_len = max_packet_len.unwrap_or(1);
+        if self.total_len >= target_len {
+            return Ok(true);
+        }
+
+        let mut iter = self
+            .cursor
+            .iter(mem)
+            .map_err(|e| CollateRxError::Queue(NetQueuePairError::QueueIteratorFailed(e)))?;
+
+        if self.chains.is_empty() {
+            let Some(mut first_chain) = iter.next() else {
+                return Ok(false);
+            };
+            let head_index = first_chain.head_index();
+            let len = parse_rx_chain(
+                &mut first_chain,
+                mem,
+                access_platform,
+                &mut self.slices,
+                &mut self.iovecs,
+            )
+            .map_err(|e| CollateRxError::BadChain(head_index, e))?;
+            self.chains.push(RxChain {
+                head_index,
+                len,
+                slice_count: self.slices.len(),
+            });
+            self.total_len = len;
+        }
+
+        while self.total_len < target_len && self.iovecs.len() < MAX_RX_IOVECS {
+            let Some(mut desc_chain) = iter.next() else {
+                break;
+            };
+            let slice_start = self.slices.len();
+            let Ok(len) = parse_rx_chain(
+                &mut desc_chain,
+                mem,
+                access_platform,
+                &mut self.slices,
+                &mut self.iovecs,
+            ) else {
+                iter.go_to_previous_position();
+                break;
+            };
+            self.chains.push(RxChain {
+                head_index: desc_chain.head_index(),
+                len,
+                slice_count: self.slices.len() - slice_start,
+            });
+            self.total_len = self.total_len.saturating_add(len);
+        }
+
+        Ok(true)
+    }
+
+    fn consume(&mut self, used_chains: usize) {
+        let drop_slices: usize = self.chains[..used_chains]
+            .iter()
+            .map(|c| c.slice_count)
+            .sum();
+        let drop_bytes: usize = self.chains[..used_chains].iter().map(|c| c.len).sum();
+        self.chains.drain(..used_chains);
+        self.slices.drain(..drop_slices);
+        self.iovecs.drain(..drop_slices);
+        self.total_len -= drop_bytes;
+    }
+
+    fn has_more(&self, mem: &M) -> Result<bool, NetQueuePairError> {
+        if !self.chains.is_empty() {
+            return Ok(true);
+        }
+        Ok(clone_queue(&self.cursor)
+            .iter(mem)
+            .map_err(NetQueuePairError::QueueIteratorFailed)?
+            .next()
+            .is_some())
+    }
+}
+
 #[derive(Clone)]
 pub struct RxVirtio {
     pub counter_bytes: Wrapping<u64>,
@@ -425,94 +547,90 @@ impl RxVirtio {
         let mut rate_limit_reached = false;
         let batch_budget = usize::from(queue.size() / 2).max(1);
         let mut used_in_call = 0usize;
+        let mut buffers = RxBuffers::new(queue);
         queue
             .disable_notification(mem)
             .map_err(NetQueuePairError::QueueDisableNotification)?;
 
         loop {
-            let mut iter = queue
-                .iter(mem)
-                .map_err(NetQueuePairError::QueueIteratorFailed)?;
-            let Some(mut desc_chain) = iter.next() else {
-                if queue
-                    .enable_notification(mem)
-                    .map_err(NetQueuePairError::QueueEnableNotification)?
-                {
-                    queue
-                        .disable_notification(mem)
-                        .map_err(NetQueuePairError::QueueDisableNotification)?;
-                    continue;
-                }
-                break;
-            };
             if rate_limit_reached || used_in_call >= batch_budget {
-                exhausted_descs = false;
-                queue.go_to_previous_position();
+                if buffers.has_more(mem)?
+                    || queue
+                        .enable_notification(mem)
+                        .map_err(NetQueuePairError::QueueEnableNotification)?
+                {
+                    exhausted_descs = false;
+                }
                 break;
             }
 
-            // Slices for dirty tracking and header updates after readv()
-            let mut slices: SmallVec<[VolatileSlice<'_, MS<'_, M>>; CHAIN_INLINE_DESCS]> =
-                SmallVec::new();
-            let mut iovecs = Iovecs::new();
-
-            // Parse the descriptor chain into iovecs. On error, the offending
-            // head descriptor is still added to the used ring with len 0
-            // below, so the guest does not see a descriptor leak.
-            let chain_len = match parse_rx_chain(
-                &mut desc_chain,
-                mem,
-                access_platform,
-                &mut slices,
-                &mut iovecs,
-            ) {
-                Ok(chain_len) => chain_len,
-                Err(e) => {
+            // Collate available descriptor chains into `buffers` before reading
+            // from TAP. On first chain error, publish that head descriptor with
+            // len 0 so the guest does not see a descriptor leak.
+            match buffers.collate(mem, access_platform, None) {
+                Ok(true) => {}
+                Ok(false) => {
+                    if queue
+                        .enable_notification(mem)
+                        .map_err(NetQueuePairError::QueueEnableNotification)?
+                    {
+                        queue
+                            .disable_notification(mem)
+                            .map_err(NetQueuePairError::QueueDisableNotification)?;
+                        continue;
+                    }
+                    break;
+                }
+                Err(CollateRxError::Queue(e)) => return Err(e),
+                Err(CollateRxError::BadChain(head_index, e)) => {
+                    queue.set_next_avail(queue.next_avail().wrapping_add(1));
                     queue
-                        .add_used_batch(mem, &[(desc_chain.head_index(), 0)])
+                        .add_used_batch(mem, &[(head_index, 0)])
                         .map_err(NetQueuePairError::QueueAddUsed)?;
                     let _ = queue.enable_notification(mem);
                     return Err(e);
                 }
-            };
+            }
 
-            let len = match read_tap(tap, &mut iovecs, chain_len) {
-                Ok(TapRead::WouldBlock) => {
-                    exhausted_descs = false;
-                    queue.go_to_previous_position();
-                    break;
-                }
-                Ok(TapRead::DropZero) => 0,
-                Ok(TapRead::Oversized) => {
-                    mark_slices_dirty(&slices, chain_len);
-                    queue.go_to_previous_position();
-                    error!("net: rx: dropping truncated frame (exceeds {chain_len} byte buffer)");
+            let head_index = buffers.chains[0].head_index;
+            let len = match read_tap(tap, &mut buffers.iovecs, buffers.total_len)? {
+                TapRead::WouldBlock => {
                     exhausted_descs = false;
                     break;
                 }
-                Ok(TapRead::Frame(bytes_read)) => {
+                TapRead::DropZero => 0,
+                TapRead::Oversized => {
+                    mark_slices_dirty(&buffers.slices, buffers.total_len);
+                    error!(
+                        "net: rx: dropping truncated frame (exceeds {} byte buffer)",
+                        buffers.total_len
+                    );
+                    exhausted_descs = false;
+                    break;
+                }
+                TapRead::Frame(bytes_read) => {
                     // readv() bypasses dirty bitmap. Update the touched pages manually
-                    mark_slices_dirty(&slices, bytes_read);
+                    mark_slices_dirty(&buffers.slices, bytes_read);
                     bytes_read as u32
-                }
-                Err(e) => {
-                    queue.go_to_previous_position();
-                    return Err(e);
                 }
             };
 
             // num_buffers can straddle descriptors when the header is split.
             if let Err(e) = write_slices(
-                &slices,
+                &buffers.slices,
                 offset_of!(virtio_net_hdr_v1, num_buffers),
                 &u16::from(len != 0).to_le_bytes(),
             ) {
+                queue.set_next_avail(queue.next_avail().wrapping_add(1));
                 queue
-                    .add_used_batch(mem, &[(desc_chain.head_index(), 0)])
+                    .add_used_batch(mem, &[(head_index, 0)])
                     .map_err(NetQueuePairError::QueueAddUsed)?;
                 let _ = queue.enable_notification(mem);
                 return Err(NetQueuePairError::GuestMemory(e));
             }
+
+            buffers.consume(1);
+            queue.set_next_avail(queue.next_avail().wrapping_add(1));
 
             if len != 0 {
                 self.counter_bytes += Wrapping(u64::from(len) - vnet_hdr_len() as u64);
@@ -529,7 +647,7 @@ impl RxVirtio {
             }
 
             queue
-                .add_used_batch(mem, &[(desc_chain.head_index(), len)])
+                .add_used_batch(mem, &[(head_index, len)])
                 .map_err(NetQueuePairError::QueueAddUsed)?;
 
             used_in_call += 1;
