@@ -294,15 +294,20 @@ impl NetEpollHandler {
             .is_some_and(|r| r.is_blocked());
 
         // Start to listen on RX_TAP_EVENT only when the rate limit is not reached
-        if !self.net.rx_tap_listening && !rate_limit_reached {
-            net_util::register_listener(
-                self.net.epoll_fd.unwrap(),
-                self.net.tap.as_raw_fd(),
-                epoll::Events::EPOLLIN,
-                u64::from(self.net.tap_rx_event_id),
-            )
-            .map_err(DeviceError::IoError)?;
-            self.net.rx_tap_listening = true;
+        if !rate_limit_reached {
+            if !self.net.rx_tap_listening {
+                net_util::register_listener(
+                    self.net.epoll_fd.unwrap(),
+                    self.net.tap.as_raw_fd(),
+                    epoll::Events::EPOLLIN,
+                    u64::from(self.net.tap_rx_event_id),
+                )
+                .map_err(DeviceError::IoError)?;
+                self.net.rx_tap_listening = true;
+            }
+            if self.net.rx.has_pending_frame() {
+                self.handle_rx_tap_event()?;
+            }
         }
 
         Ok(())

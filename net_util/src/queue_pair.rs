@@ -578,6 +578,14 @@ impl RxVirtio {
         }
     }
 
+    pub fn has_pending_frame(&self) -> bool {
+        !self.pending_frame.is_empty()
+    }
+
+    pub fn clear_pending_frame(&mut self) {
+        self.pending_frame.clear();
+    }
+
     pub fn set_acked_features(&mut self, acked_features: u64) {
         self.acked_features = acked_features;
         self.pending_frame.clear();
@@ -1960,10 +1968,20 @@ mod tests {
             rx.process_desc_chain(&mem, &tap, &mut queue, &mut None, None)
                 .unwrap()
         );
-        assert!(!rx.pending_frame.is_empty());
+        assert!(rx.has_pending_frame());
+
+        rx.clear_pending_frame();
+        assert!(!rx.has_pending_frame());
+
+        peer.send(&[0xab; 76]).unwrap();
+        assert!(
+            rx.process_desc_chain(&mem, &tap, &mut queue, &mut None, None)
+                .unwrap()
+        );
+        assert!(rx.has_pending_frame());
 
         rx.set_acked_features(0);
-        assert!(rx.pending_frame.is_empty());
+        assert!(!rx.has_pending_frame());
 
         peer.send(&[0xcd; 24]).unwrap();
         let exhausted = rx

@@ -330,15 +330,30 @@ impl VhostUserBackendMut for VhostUserNetBackend {
         match device_event {
             0 => {
                 thread.attach_tap_queue(&vrings[0])?;
-                if thread.tap_attached && !thread.net.rx_tap_listening {
-                    net_util::register_listener(
-                        thread.net.epoll_fd.unwrap(),
-                        thread.net.tap.as_raw_fd(),
-                        epoll::Events::EPOLLIN,
-                        u64::from(thread.net.tap_rx_event_id),
-                    )
-                    .map_err(Error::RegisterTapListener)?;
-                    thread.net.rx_tap_listening = true;
+                if thread.tap_attached {
+                    if !thread.net.rx_tap_listening {
+                        net_util::register_listener(
+                            thread.net.epoll_fd.unwrap(),
+                            thread.net.tap.as_raw_fd(),
+                            epoll::Events::EPOLLIN,
+                            u64::from(thread.net.tap_rx_event_id),
+                        )
+                        .map_err(Error::RegisterTapListener)?;
+                        thread.net.rx_tap_listening = true;
+                    }
+                    if thread.net.rx.has_pending_frame() {
+                        let mut vring = vrings[0].get_mut();
+                        if vring.get_queue().ready()
+                            && thread
+                                .net
+                                .process_rx(self.mem.memory().deref(), vring.get_queue_mut())
+                                .map_err(Error::NetQueuePair)?
+                        {
+                            vring
+                                .signal_used_queue()
+                                .map_err(Error::FailedSignalingUsedQueue)?;
+                        }
+                    }
                 }
             }
             1 | 4 => {
@@ -388,6 +403,7 @@ impl VhostUserBackendMut for VhostUserNetBackend {
             return Ok(());
         };
         let thread = thread.get_mut().unwrap();
+        thread.net.rx.clear_pending_frame();
         if thread.tap_attached {
             // A detached queue polls as an error, so remove its listeners first.
             thread.unregister_rx_tap_listener()?;
