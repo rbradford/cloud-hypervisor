@@ -224,6 +224,53 @@ where
     }
 }
 
+fn write_used_ring<B, A>(
+    ring: &B,
+    addr: impl Fn(u64) -> A,
+    queue_size: u16,
+    next_used: u16,
+    entries: &[(u16, u32)],
+) -> Result<u16, virtio_queue::Error>
+where
+    B: Bytes<A> + ?Sized,
+    B::E: Into<vm_memory::GuestMemoryError>,
+{
+    if let &[(head_index, len)] = entries {
+        let slot = u64::from(next_used % queue_size);
+        let offset = VIRTQ_USED_RING_HEADER_SIZE + slot * VIRTQ_USED_ELEMENT_SIZE;
+        let mut elem = [0u8; 8];
+        elem[..4].copy_from_slice(&u32::from(head_index).to_le_bytes());
+        elem[4..].copy_from_slice(&len.to_le_bytes());
+        ring.write_slice(&elem, addr(offset))
+            .map_err(|e| virtio_queue::Error::GuestMemory(e.into()))?;
+    } else {
+        let start_slot = usize::from(next_used % queue_size);
+        let first_len = entries.len().min(usize::from(queue_size) - start_slot);
+        let mut buf = [0u8; 64 * 8];
+        for (slot_base, slice) in [
+            (start_slot, &entries[..first_len]),
+            (0, &entries[first_len..]),
+        ] {
+            let mut slot = slot_base;
+            for chunk in slice.chunks(64) {
+                for (i, &(head_index, len)) in chunk.iter().enumerate() {
+                    buf[i * 8..i * 8 + 4].copy_from_slice(&u32::from(head_index).to_le_bytes());
+                    buf[i * 8 + 4..i * 8 + 8].copy_from_slice(&len.to_le_bytes());
+                }
+                let offset = VIRTQ_USED_RING_HEADER_SIZE + slot as u64 * VIRTQ_USED_ELEMENT_SIZE;
+                ring.write_slice(&buf[..chunk.len() * 8], addr(offset))
+                    .map_err(|e| virtio_queue::Error::GuestMemory(e.into()))?;
+                slot += chunk.len();
+            }
+        }
+    }
+
+    let updated = Wrapping(next_used) + Wrapping(entries.len() as u16);
+    ring.store(u16::to_le(updated.0), addr(2), Ordering::Release)
+        .map_err(|e| virtio_queue::Error::GuestMemory(e.into()))?;
+    Ok(updated.0)
+}
+
 /// Checked descriptor chain access and batch used ring operations for a virtio queue.
 pub trait QueueExt: QueueT {
     /// Pop one chain and validate its descriptors as they are consumed.
@@ -279,26 +326,25 @@ pub trait QueueExt: QueueT {
             .checked_add(ring_size)
             .ok_or(virtio_queue::Error::AddressOverflow)?;
 
-        let mut slot = self.next_used() % queue_size;
-        for &(head_index, len) in entries {
-            let offset = VIRTQ_USED_RING_HEADER_SIZE + u64::from(slot) * VIRTQ_USED_ELEMENT_SIZE;
-            let mut elem = [0u8; 8];
-            elem[..4].copy_from_slice(&u32::from(head_index).to_le_bytes());
-            elem[4..].copy_from_slice(&len.to_le_bytes());
-            mem.write_slice(&elem, used_ring.unchecked_add(offset))
-                .map_err(virtio_queue::Error::GuestMemory)?;
-            slot = (slot + 1) % queue_size;
-        }
+        let next_used = if let Ok(used_slice) = mem.get_slice(used_ring, ring_size as usize) {
+            write_used_ring(
+                &used_slice,
+                |offset| offset as usize,
+                queue_size,
+                self.next_used(),
+                entries,
+            )?
+        } else {
+            write_used_ring(
+                mem,
+                |offset| used_ring.unchecked_add(offset),
+                queue_size,
+                self.next_used(),
+                entries,
+            )?
+        };
 
-        let updated = Wrapping(self.next_used()) + Wrapping(entries.len() as u16);
-        mem.store(
-            u16::to_le(updated.0),
-            used_ring.unchecked_add(2),
-            Ordering::Release,
-        )
-        .map_err(virtio_queue::Error::GuestMemory)?;
-
-        self.set_next_used(updated.0);
+        self.set_next_used(next_used);
         Ok(())
     }
 
